@@ -1,0 +1,163 @@
+{
+ "eye": [
+  0.20499999821186066,
+  -0.3199999928474426,
+  0.22200000286102295
+ ],
+ "right": [
+  1.0,
+  0.0,
+  0.0
+ ],
+ "up": [
+  0.0,
+  -1.3435884227419592e-07,
+  1.0
+ ],
+ "forward": [
+  -0.0,
+  1.0,
+  1.3435884227419592e-07
+ ],
+ "lens_mm": 35.0,
+ "sensor_w_mm": 31.200000762939453,
+ "sensor_w_film_mm": 24.000000586876503,
+ "sensor_fit": "HORIZONTAL",
+ "overscan": 1.3,
+ "plate_px": [
+  1404,
+  2496
+ ],
+ "film_px": [
+  1080,
+  1920
+ ],
+ "shift": [
+  0.0,
+  0.0
+ ],
+ "tan_half_x": 0.44571429661342077,
+ "tan_half_y": 0.7923809717571925,
+ "dof": {
+  "fstop": 8.0,
+  "focus": 0.42496436834335327
+ },
+ "frame": 61,
+ "lamp": {
+  "name": "Spot lamp",
+  "pos": [
+   0.20499999821186066,
+   0.16500000655651093,
+   0.45500001311302185
+  ],
+  "dir": [
+   0.11918219923973083,
+   -0.043108321726322174,
+   -0.9919360876083374
+  ],
+  "energy": 75.0,
+  "color": [
+   1.0,
+   0.800000011920929,
+   0.5600000023841858
+  ],
+  "radius": 0.009999999776482582,
+  "hide": false,
+  "profile": {
+   "core_deg": 6.0,
+   "shoulder_deg": 14.0,
+   "shoulder_w": 0.6,
+   "skirt_w": 0.09,
+   "skirt_k": 2.0
+  }
+ },
+ "hidden": [
+  "Ember_00",
+  "Ember_01",
+  "Ember_02",
+  "Ember_03",
+  "Ember_04",
+  "Ember_05",
+  "Ember_06",
+  "Ember_07",
+  "Ember_08",
+  "Ember_09",
+  "Specks"
+ ],
+ "note": "written by tools/make_assets.py from tools/plates.py output. Metres, tank space (origin inside front-left-bottom corner, X right, Y back, Z up).",
+ "plate": {
+  "a": "plate-a.webp",
+  "b": "plate-b.webp",
+  "w": 1404,
+  "h": 2496
+ },
+ "depth": {
+  "file": "depth.png",
+  "grid": [
+   351,
+   624
+  ],
+  "near": 0.25,
+  "far": 0.8,
+  "encoding": "forward distance from eye = near + (R*256+G)/65535*(far-near); B=255 hit"
+ },
+ "lift": {
+  "file": "lift.png",
+  "w": 87,
+  "h": 156,
+  "stops": 2.4
+ },
+ "grade": {
+  "ev": 1.0,
+  "pivot": -6,
+  "hdr": 0.38,
+  "lift": 2.4,
+  "sigma": 0.038461538461538464,
+  "toe": 0.5,
+  "sdesat": 0.35,
+  "chclip": 0.7,
+  "hiwarm": [
+   1,
+   0.96,
+   0.84
+  ],
+  "gdesat": 0.3
+ },
+ "haze": {
+  "haze": 0.32,
+  "front": 0.35,
+  "top": 0.12,
+  "plume": 5.0,
+  "plume_deg": 6.0,
+  "g": 0.45,
+  "color": [
+   0.52,
+   0.8,
+   1.0
+  ],
+  "K": 3.0357781158727155
+ },
+ "surface_K": 1.0,
+ "water": 0.42,
+ "tank": [
+  0.45,
+  0.3,
+  0.45
+ ],
+ "glass": 0.006,
+ "fish_bounds": [
+  [
+   0.13,
+   0.05,
+   0.06
+  ],
+  [
+   0.33,
+   0.225,
+   0.35
+  ]
+ ],
+ "window": {
+  "y": -0.006
+ }
+}

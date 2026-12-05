@@ -1,6 +1,8 @@
-// The aquarium, live. The still tank is a Blender plate over its own depth (plate.js); the fish, specks and food are
-// three.js lit by a model of the one lamp (light.js). The visitor leans by moving the pointer or tilting the phone,
-// taps the water to drop food, taps near a fish to make the shoal dart.
+// The aquarium, live. The still tank is a plate over its own depth (plate.js): at its centre, exactly the reference
+// clip's tank (its temporal median); the fish, specks and food are three.js lit by a model of the one lamp (light.js).
+// Everything is drawn into a fixed 960-pixel-high picture (the clip's 540 x 960), given the clip's moving grain at 24
+// steps a second, and shown scaled to the window with smooth filtering, as a video player would. The visitor leans by
+// moving the pointer or tilting the phone, taps the water to drop food, taps near a fish to make the shoal dart.
 import * as THREE from 'three';
 import { lightUniforms } from './light.js';
 import { decodeDepth, makeSurfaceLookup, makePlate } from './plate.js';
@@ -11,6 +13,11 @@ const canvas = document.getElementById('view');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const A = './assets/';
 
+const RT_H = 960;                     // the picture's height in pixels (the clip's)
+const CAP = new URLSearchParams(location.search).has('cap');   // test mode: picture shown 1:1 at the top left, clock stopped
+// grain sizes (display units, 0-1) for the slow and fresh shares and a little colour: fitted by tools/compare.py
+const GRAIN = { slow: 0.056, fresh: 0.031, chroma: 0.010 };
+const FISH_BLUR = '0.70';             // px of gaussian on the fish layer (GUESS; the clip's fish are soft at the outline)
 const LEAN_X = 0.025, LEAN_Z = 0.015, LEAN_DOWN = 0.010;   // metres of eye travel at the limits (checked against the plate)
 
 async function loadImage(url) {
@@ -28,13 +35,16 @@ function texFrom(img, mip) {
 
 async function main() {
   const cam = await (await fetch(A + 'camera.json')).json();
-  const [imA, imB, imD, imL, fishJson] = await Promise.all([
+  const [imA, imB, imD, imL, imG, imS, fishJson] = await Promise.all([
     loadImage(A + cam.plate.a), loadImage(A + cam.plate.b).catch(() => null), loadImage(A + cam.depth.file), loadImage(A + cam.lift.file),
+    loadImage(A + cam.grain.file), loadImage(A + cam.sway.file),
     fetch(A + 'ember.json').then((r) => r.json())]);
-  const tex = { a: texFrom(imA, true), b: imB ? texFrom(imB, true) : null, lift: texFrom(imL, false) };
+  const plan = await (await fetch(A + 'shoal.json')).json();
+  const tex = { a: texFrom(imA, true), b: imB ? texFrom(imB, true) : null, lift: texFrom(imL, false), grain: texFrom(imG, false), sway: texFrom(imS, false) };
+  tex.sway.minFilter = tex.sway.magFilter = THREE.NearestFilter;
   if (!tex.b) tex.b = tex.a;
 
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance', alpha: false });
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', alpha: false });
   renderer.setClearColor(0x000000, 1);
   renderer.autoClear = true;
   const scene = new THREE.Scene();
@@ -44,47 +54,81 @@ async function main() {
   const U = lightUniforms(cam, tex);
   const depth = decodeDepth(imD, cam);
   const surfaceAt = makeSurfaceLookup(depth, cam);
-  const plate = makePlate(depth, cam, tex, U);
+  const plate = makePlate(depth, cam, tex, U, cam.sway);
   scene.add(plate);
   const meshes = makeFishMeshes(fishJson, U);
   scene.add(meshes.meshBody, meshes.meshFin);
   const motion = { value: reduced.matches ? 0.55 : 1.0 };
   U.uMotion.value = motion.value;
   reduced.addEventListener('change', () => { motion.value = reduced.matches ? 0.55 : 1.0; U.uMotion.value = motion.value; });
-  const shoal = new Shoal(cam, surfaceAt, motion);
-  const specks = makeSpecks(cam, U, 1400);
+  const shoal = new Shoal(cam, surfaceAt, motion, plan);
+  const specks = makeSpecks(cam, U, 900);
   scene.add(specks);
   const food = makeFood(U, 64);
   scene.add(food);
 
-  // the finish: fresh grain each frame and a light vignette, over the whole frame (the film grade (tools/finish.py) camera(), live)
-  const finishMat = new THREE.ShaderMaterial({
-    uniforms: { uSeed: { value: 0 }, uFrame: { value: new THREE.Vector4(0, 0, 1, 1) } },
-    vertexShader: 'void main(){ gl_Position = vec4(position.xy, 0.0, 1.0); }',
+  // ---- the picture: the scene into a fixed-size target (4x MSAA), then the clip's grain at that size, then shown
+  // scaled to the canvas. Grain measured against the clip's median (tools/video_stats.py): luminance noise in blobs of
+  // about 2 px (autocorrelation 0.70 at 1 px, 0.30 at 2, 0 at 4), most of it slow (frame-to-frame correlation 0.78,
+  // gone by about 10 frames) with a small fresh share; its size grows with the square root of the picture's level.
+  const rtScene = new THREE.WebGLRenderTarget(4, 4, { samples: 4, depthBuffer: true, colorSpace: THREE.NoColorSpace });
+  const rtPic = new THREE.WebGLRenderTarget(4, 4, { depthBuffer: false, colorSpace: THREE.NoColorSpace,
+    minFilter: THREE.LinearFilter, magFilter: CAP ? THREE.NearestFilter : THREE.LinearFilter });
+  // the fish are drawn on their own (over the plate's depth) and softened by a small blur before they join the picture:
+  // the clip's fish are soft at the outline (depth of field and motion over a 24-sample frame)
+  const rtFish = new THREE.WebGLRenderTarget(4, 4, { samples: 4, depthBuffer: true, colorSpace: THREE.NoColorSpace });
+  const rtBlurA = new THREE.WebGLRenderTarget(4, 4, { depthBuffer: false, colorSpace: THREE.NoColorSpace });
+  const rtBlurB = new THREE.WebGLRenderTarget(4, 4, { depthBuffer: false, colorSpace: THREE.NoColorSpace });
+  const blurMat = new THREE.ShaderMaterial({
+    uniforms: { tSrc: { value: null }, uDir: { value: new THREE.Vector2() } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }',
     fragmentShader: /* glsl */`
-      uniform float uSeed; uniform vec4 uFrame;
-      float h(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
-      void main() {
-        vec2 p = gl_FragCoord.xy;
-        // gaussian-ish grain from three uniforms, a little soft
-        float n = (h(p + uSeed) + h(p + uSeed * 1.7 + 17.0) + h(p + vec2(1.0, 0.0) + uSeed) - 1.5) * 1.6;
-        // the vignette on the full 9:16 frame (uFrame: its origin and size in device pixels)
-        vec2 q = (p - uFrame.xy) / uFrame.zw * 2.0 - 1.0;
-        float r2 = q.x * q.x * 0.75 + q.y * q.y * 0.45;
-        float vig = pow(1.0 - 0.12 * pow(clamp(r2, 0.0, 1.4), 1.1), 1.0 / 2.2);
-        // out = dst * k + c: the grain's share that scales with the picture, and a small lift-free share for the dark
-        float k = vig * (1.0 - 0.012 + 0.012 * n);
-        float c = max(0.0, 0.0028 * (n + 0.8));
-        gl_FragColor = vec4(vec3(c), clamp(k, 0.0, 1.0));
+      uniform sampler2D tSrc; uniform vec2 uDir; varying vec2 vUv;
+      void main() {      // gaussian, sigma ${FISH_BLUR} px (premultiplied colour and coverage)
+        vec4 s = vec4(0.0); float wt = 0.0;
+        for (int i = -3; i <= 3; i++) { float w = exp(-0.5 * float(i * i) / (${FISH_BLUR} * ${FISH_BLUR})); s += texture2D(tSrc, vUv + uDir * float(i)) * w; wt += w; }
+        gl_FragColor = s / wt;
       }`,
-    depthTest: false, depthWrite: false, transparent: true,
-    blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.SrcAlphaFactor,
+    depthTest: false, depthWrite: false,
   });
-  const tri = new THREE.BufferGeometry();
-  tri.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
-  const finishMesh = new THREE.Mesh(tri, finishMat);
-  finishMesh.frustumCulled = false; finishMesh.renderOrder = 10;
-  scene.add(finishMesh);
+  const quad = new THREE.BufferGeometry();
+  quad.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
+  const grainMat = new THREE.ShaderMaterial({
+    uniforms: { tSrc: { value: rtScene.texture }, tFish: { value: rtBlurB.texture }, tAmp: { value: tex.grain }, uOff: { value: 0 },
+      uAmp: { value: cam.grain.scale / cam.grain.beam }, uF: { value: 0 }, uK: { value: new THREE.Vector3(GRAIN.slow, GRAIN.fresh, GRAIN.chroma) } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: /* glsl */`
+      uniform sampler2D tSrc, tFish, tAmp; uniform float uF, uOff, uAmp; uniform vec3 uK; varying vec2 vUv;
+      float h(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z) - 0.5; }
+      // white noise on a 2 px lattice, bilinear between lattice points: blobs of about 2 px
+      float lat(vec2 q, float t) { vec2 i = floor(q), f = fract(q);
+        return mix(mix(h(vec3(i, t)), h(vec3(i + vec2(1, 0), t)), f.x), mix(h(vec3(i + vec2(0, 1), t)), h(vec3(i + vec2(1, 1), t)), f.x), f.y); }
+      void main() {
+        vec4 fsh = texture2D(tFish, vUv);
+        vec3 c = texture2D(tSrc, vUv).rgb * (1.0 - fsh.a) + fsh.rgb;
+        vec2 q = gl_FragCoord.xy / 2.6;
+        // slow part: keys every 10 frames, smoothly blended (the clip's grain decorrelates over about 10 frames)
+        float k = uF / 10.0, k0 = floor(k), w = smoothstep(0.0, 1.0, k - k0);
+        float slow = mix(lat(q, k0), lat(q + 17.3, k0 + 1.0), w) / sqrt(1.0 - 2.0 * w * (1.0 - w));
+        float fresh = lat(q + 41.7, 1000.0 + uF);
+        float n = slow * uK.x + fresh * uK.y;
+        // the clip's own noise level at this place (assets/grain.png), relative to the beam's
+        vec2 fp = vec2((gl_FragCoord.x + uOff) / 540.0, 1.0 - gl_FragCoord.y / 960.0);
+        float s = pow(texture2D(tAmp, fp).r * uAmp, 0.85);   // exponent fitted by tools/compare.py's regions
+        vec3 ch = vec3(lat(q + 5.1, k0 + 300.0), lat(q + 9.7, k0 + 600.0), lat(q + 3.3, k0 + 900.0));
+        gl_FragColor = vec4(c + (n + ch * uK.z) * s, 1.0);
+      }`,
+    depthTest: false, depthWrite: false,
+  });
+  const presentMat = new THREE.ShaderMaterial({
+    uniforms: { tSrc: { value: rtPic.texture } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: 'uniform sampler2D tSrc; varying vec2 vUv; void main(){ gl_FragColor = vec4(texture2D(tSrc, vUv).rgb, 1.0); }',
+    depthTest: false, depthWrite: false,
+  });
+  const post = new THREE.Scene(), postCam = new THREE.Camera();
+  const postMesh = new THREE.Mesh(quad, grainMat); postMesh.frustumCulled = false; post.add(postMesh);
+  let rw = 540;
 
   // ---- the view: an off-axis frustum through a fixed window (the film frame at the front glass), from a leaning eye
   const E0 = new THREE.Vector3(...cam.eye), R = new THREE.Vector3(...cam.right), Up = new THREE.Vector3(...cam.up), F = new THREE.Vector3(...cam.forward);
@@ -92,7 +136,7 @@ async function main() {
   const tanFx = cam.tan_half_x / cam.overscan, tanFy = cam.tan_half_y / cam.overscan;
   const basis = new THREE.Matrix4().makeBasis(R, Up, F.clone().negate());
   camera.quaternion.setFromRotationMatrix(basis);
-  let cssW = 1, cssH = 1, dpr = 1, frameCss = { x: 0, y: 0, w: 1, h: 1 };
+  let cssW = 1, cssH = 1, dpr = 1;
   const lean = { x: 0, z: 0, tx: 0, tz: 0 };
   const near = 0.05, far = 2.0;
   function setView() {
@@ -105,20 +149,23 @@ async function main() {
     camera.projectionMatrix.makePerspective((cx - hw) * k, (cx + hw) * k, (cz + hh) * k, (cz - hh) * k, near, far);
     camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
     U.uEye.value.copy(camera.position);
-    const pxPerTan = cssH * dpr / (2 * tanFy);
-    specks.material.uniforms.uPx.value = pxPerTan; specks.material.uniforms.uDpr.value = dpr;
-    food.material.uniforms.uPx.value = pxPerTan; food.material.uniforms.uDpr.value = dpr;
+    const pxPerTan = RT_H / (2 * tanFy);
+    specks.material.uniforms.uPx.value = pxPerTan; specks.material.uniforms.uDpr.value = 1;
+    food.material.uniforms.uPx.value = pxPerTan; food.material.uniforms.uDpr.value = 1;
   }
   function resize() {
     const vw = window.innerWidth, vh = window.innerHeight;
     cssH = vh; cssW = Math.min(vw, Math.round(vh * 9 / 16));
     dpr = Math.min(window.devicePixelRatio || 1, 2);
+    rw = Math.min(540, Math.round(RT_H * cssW / cssH));
+    for (const t of [rtScene, rtPic, rtFish, rtBlurA, rtBlurB]) t.setSize(rw, RT_H);
+    grainMat.uniforms.uOff.value = (540 - rw) / 2;
+    if (CAP) {                      // 1:1 device pixels at the top left, for screenshot measurement
+      cssW = rw / dpr; cssH = RT_H / dpr;
+      Object.assign(canvas.style, { position: 'absolute', left: '0', top: '0' });
+    }
     renderer.setPixelRatio(dpr);
     renderer.setSize(cssW, cssH, true);
-    // the 9:16 frame in device pixels, for the vignette (wider than the canvas on narrow phones)
-    const fw = vh * 9 / 16;
-    frameCss = { x: (cssW - fw) / 2, y: 0, w: fw, h: vh };
-    finishMat.uniforms.uFrame.value.set(frameCss.x * dpr, 0, fw * dpr, vh * dpr);
     setView();
   }
   window.addEventListener('resize', resize);
@@ -205,14 +252,38 @@ async function main() {
     lean.x += (lean.tx * lim - lean.x) * ease; lean.z += (lean.tz * lim - lean.z) * ease;
     setView();
     U.uTime.value += dt;
+    f24t += dt; while (f24t >= 1 / 24) { f24t -= 1 / 24; f24++; }     // the grain steps at the clip's 24 a second
     shoal.step(dt);
     shoal.write(meshes);
     food.userData.update(shoal.flakes);
-    finishMat.uniforms.uSeed.value = (now * 0.0731) % 1000;
-    renderer.render(scene, camera);
+    draw();
+  }
+  let f24 = 0, f24t = 0;
+  function draw() {
+    specks.material.uniforms.uF24.value = f24 % 4800;
+    meshes.meshBody.visible = meshes.meshFin.visible = false;
+    renderer.setRenderTarget(rtScene); renderer.render(scene, camera);
+    // the fish alone, behind whatever of the plate is in front of them
+    meshes.meshBody.visible = meshes.meshFin.visible = true; specks.visible = food.visible = false;
+    plate.children.forEach((m) => { m.material.colorWrite = false; });
+    renderer.setClearColor(0x000000, 0);
+    renderer.setRenderTarget(rtFish); renderer.render(scene, camera);
+    renderer.setClearColor(0x000000, 1);
+    plate.children.forEach((m) => { m.material.colorWrite = true; });
+    specks.visible = food.visible = true;
+    postMesh.material = blurMat;
+    blurMat.uniforms.tSrc.value = rtFish.texture; blurMat.uniforms.uDir.value.set(1 / rw, 0);
+    renderer.setRenderTarget(rtBlurA); renderer.render(post, postCam);
+    blurMat.uniforms.tSrc.value = rtBlurA.texture; blurMat.uniforms.uDir.value.set(0, 1 / RT_H);
+    renderer.setRenderTarget(rtBlurB); renderer.render(post, postCam);
+    postMesh.material = grainMat; grainMat.uniforms.uF.value = f24 % 4800;
+    renderer.setRenderTarget(rtPic); renderer.render(post, postCam);
+    postMesh.material = presentMat;
+    renderer.setRenderTarget(null); renderer.render(post, postCam);
   }
   function frame(now) {
     raf = requestAnimationFrame(frame);
+    if (CAP) return;
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
     advance(dt, now);
     frames++;
@@ -229,6 +300,12 @@ async function main() {
     return n;
   };
   stats.tap = (x, y) => tap(x, y);
+  stats.parts = { renderer, rtPic, specks, grainMat, meshes, food, plate, draw };
+  // test: put everything at frame k of the clip's 24 fps loop (idle fish, grain, ripple) and draw it
+  stats.seek = (k) => {
+    shoal.seek(k / 24); U.uTime.value = k / 24; f24 = k; f24t = 0;
+    setView(); shoal.write(meshes); food.userData.update(shoal.flakes); draw(); return k;
+  };
   stats.bench = (n = 30) => { const gl = renderer.getContext(); gl.finish(); const t0 = performance.now(); let t = t0; for (let i = 0; i < n; i++) { t += 16.7; advance(1 / 60, t); gl.finish(); } return (performance.now() - t0) / n; };
   canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); running = false; cancelAnimationFrame(raf); });
   canvas.addEventListener('webglcontextrestored', () => location.reload());

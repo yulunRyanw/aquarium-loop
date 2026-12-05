@@ -1,7 +1,11 @@
 // Specks drifting in the beam, and the food. Both are points lit by the lamp model and graded like the plate.
 // Specks (as the film scene's build_particles, fewer): seeded in a 6 cm column round the lamp axis, each wobbling on
 // slow sines and settling 1.6 mm/s down and a little toward +x, shrinking to nothing at the ends of its run so the
-// wrap is never seen. They are additive and bright only where the beam lights them.
+// wrap is never seen. They are additive and bright only where the beam lights them. Seen through the film camera's
+// f/8 lens focused at 0.425 m, most are out of focus: soft blobs of 1-5 px in the 960 px picture, their light spread
+// over the blur, and each twinkles slowly as it turns in the light (the clip's flecks change in place over about
+// half a second; tools/video_stats.py).
+export const SPK = { gain: 0.28, coc: 2.0, twinkle: 0.6, flicker: 2.0, min: 2.4 };
 import * as THREE from 'three';
 import { LIGHT_GLSL } from './light.js';
 
@@ -24,10 +28,10 @@ export function makeSpecks(cam, U, count) {
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('aAtt', new THREE.BufferAttribute(att, 4));
   const mat = new THREE.ShaderMaterial({
-    uniforms: Object.assign({ uPx: { value: 1000 }, uDpr: { value: 1 } }, U),
+    uniforms: Object.assign({ uPx: { value: 1000 }, uDpr: { value: 1 }, uF24: { value: 0 } }, U),
     vertexShader: /* glsl */`
       ${LIGHT_GLSL}
-      uniform float uPx, uDpr;
+      uniform float uPx, uDpr, uF24;
       attribute vec4 aAtt;
       varying vec3 vCol;
       void main() {
@@ -46,14 +50,21 @@ export function makeSpecks(cam, U, count) {
         float dist = -mv.z;
         // the speck's diameter in pixels; drawn at least 1.6 px with its light spread over that area
         float dpx = 2.0 * aAtt.x * env * uPx / dist;
-        float sz = max(dpx, 1.6 * uDpr);
-        gl_PointSize = sz;
+        // defocus: blur angle = aperture (35 mm at f/8) x |1/focus - 1/distance|
+        float coc = ${SPK.coc.toFixed(3)} * 0.004375 * abs(1.0 / 0.425 - 1.0 / dist) * uPx;
+        float sz = max(sqrt(dpx * dpx + coc * coc), ${SPK.min.toFixed(2)});   // the blob's full width at half height
+        gl_PointSize = sz * 1.8;               // the sprite holds the gaussian's tail
         float cover = (dpx * dpx) / (sz * sz);
+        float tw = 0.5 + 0.5 * sin(tt * 6.2832 / (0.45 + 0.4 * aAtt.w) + aAtt.z * 3.0);
+        cover *= mix(1.0, tw * tw * 2.0, ${SPK.twinkle.toFixed(3)});
+        // and a fresh flicker every 24 fps frame: a speck a few pixels across, rendered with 24 samples, is noisy
+        float fl = fract(sin(dot(vec2(aAtt.y * 113.1 + aAtt.z, uF24), vec2(12.9898, 78.233))) * 43758.5453);
+        cover *= 1.0 + ${SPK.flicker.toFixed(3)} * (fl - 0.5);
         vec3 Ld; vec3 E = lampIrr(P, Ld);
         vec3 V = normalize(uEye - P);
         // GUESS: a small translucent grain scatters forward: brighter seen against the light
         float fw = 0.6 + 1.6 * pow(max(dot(-Ld, -V), 0.0), 2.0);
-        vec3 lin = vec3(0.85, 0.88, 0.85) / PI * E * fw * cover * 1.6;
+        vec3 lin = vec3(0.85, 0.88, 0.85) / PI * E * fw * cover * ${SPK.gain.toFixed(3)};
         vCol = gradeLin(lin, liftAt(P)) - gradeLin(vec3(0.0), liftAt(P));
         if (P.z > 0.418 || P.z < 0.0) vCol = vec3(0.0);
       }`,
@@ -61,7 +72,7 @@ export function makeSpecks(cam, U, count) {
       varying vec3 vCol;
       void main() {
         vec2 c = gl_PointCoord - 0.5; float r = dot(c, c) * 4.0;
-        float a = exp(-r * 2.2);
+        float a = exp(-r * 2.24);
         gl_FragColor = vec4(vCol * a, 1.0);
       }`,
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,

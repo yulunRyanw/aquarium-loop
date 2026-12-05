@@ -88,8 +88,8 @@
  "plate": {
   "a": "plate-a.webp",
   "b": "plate-b.webp",
-  "w": 1404,
-  "h": 2496
+  "w": 702,
+  "h": 1248
  },
  "depth": {
   "file": "depth.png",
@@ -159,5 +159,23 @@
  ],
  "window": {
   "y": -0.006
+ },
+ "grain": {
+  "file": "grain.png",
+  "scale": 16,
+  "beam": 3.158
+ },
+ "sway": {
+  "file": "sway.png",
+  "keys": 30,
+  "step": 8,
+  "block": 16,
+  "gx": 33,
+  "gy": 60,
+  "scale": 16,
+  "frame": [
+   540,
+   960
+  ]
  }
 }

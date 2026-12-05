@@ -68,7 +68,7 @@ function layerGeometry(depth, cam, fwd) {
   return geo;
 }
 
-export function makePlate(depth, cam, tex, U) {
+export function makePlate(depth, cam, tex, U, sway) {
   const { gw, gh, fwd } = depth;
   const back = new Float32Array(gw * gh);
   for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
@@ -80,13 +80,33 @@ export function makePlate(depth, cam, tex, U) {
     back[j * gw + i] = m;
   }
   const mk = (front) => new THREE.ShaderMaterial({
-    uniforms: { uA: { value: tex.a }, uB: { value: tex.b }, uTime: U.uTime, uMotion: U.uMotion, uGrid: { value: new THREE.Vector2(gw - 1, gh - 1) } },
+    uniforms: { uA: { value: tex.a }, uB: { value: tex.b }, uTime: U.uTime, uMotion: U.uMotion, uGrid: { value: new THREE.Vector2(gw - 1, gh - 1) },
+      uSway: { value: tex.sway }, uPlatePx: { value: new THREE.Vector2(cam.plate.w, cam.plate.h) } },
     vertexShader: /* glsl */`
       attribute float aD;
       varying vec2 vUv; varying float vD;
       void main() { vUv = uv; vD = aD; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
     fragmentShader: /* glsl */`
-      uniform sampler2D uA, uB; uniform float uTime, uMotion; uniform vec2 uGrid;
+      uniform sampler2D uA, uB, uSway; uniform float uTime, uMotion; uniform vec2 uGrid, uPlatePx;
+      const vec2 SG = vec2(${sway.gx}.0, ${sway.gy}.0); const float SK = ${sway.keys}.0;
+      // the fern's sway, measured from the clip (assets/sway.png): block shift in frame pixels at key k
+      vec2 swayKey(vec2 b, float k) {
+        b = clamp(b, vec2(0.5), SG - 0.5);
+        vec2 t = vec2((k * SG.x + b.x) / (SK * SG.x), b.y / SG.y);
+        return (texture2D(uSway, t).rg * 255.0 - 128.0) / ${sway.scale}.0;
+      }
+      vec2 swayAt(vec2 px, float key) {
+        vec2 b = px / ${sway.block}.0 - 0.5, i = floor(b), f = fract(b);
+        float k0 = mod(floor(key), SK), k1 = mod(k0 + 1.0, SK), w = fract(key);
+        vec2 d = vec2(0.0);
+        for (int n = 0; n < 2; n++) {
+          float k = n == 0 ? k0 : k1;
+          vec2 v = mix(mix(swayKey(i + 0.5, k), swayKey(i + vec2(1.5, 0.5), k), f.x),
+                       mix(swayKey(i + vec2(0.5, 1.5), k), swayKey(i + 1.5, k), f.x), f.y);
+          d += v * (n == 0 ? 1.0 - w : w);
+        }
+        return d;
+      }
       varying vec2 vUv; varying float vD;
       float h2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
       float n2(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
@@ -97,8 +117,11 @@ export function makePlate(depth, cam, tex, U) {
         float dz = length(vec2(dFdx(vD), dFdy(vD)));
         float dc = length(vec2(length(dFdx(g)), length(dFdy(g)))) + 1e-5;
         if (dz / dc > 0.025 * vD) discard;` : ''}
-        vec3 a = texture2D(uA, vUv).rgb, b = texture2D(uB, vUv).rgb;
         float t = uTime * uMotion;
+        // frame pixel (the clip's 540 x 960 is the plate's centre at one plate pixel each)
+        vec2 fpx = vUv * uPlatePx - (uPlatePx - vec2(${sway.frame[0]}.0, ${sway.frame[1]}.0)) * 0.5;
+        vec2 uv = vUv - swayAt(fpx, t * 24.0 / ${sway.step}.0) / uPlatePx;
+        vec3 a = texture2D(uA, uv).rgb, b = texture2D(uB, uv).rgb;
         // GUESS: a slow mask (cells about 1.5 cm on the sand) drifting with the ripple's travel
         vec2 q = vUv * vec2(9.0, 16.0);
         float m = 0.6 * n2(q * 0.9 + vec2(0.35 * t, 0.12 * t)) + 0.4 * n2(q * 2.1 - vec2(0.21 * t, 0.5 * t));

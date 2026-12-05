@@ -1,14 +1,15 @@
 // Ten ember tetras: the film's fish mesh (assets/ember.json, from the film's ember.py), drawn instanced, the
 // body wave and turning bend in the vertex shader, lit by the one lamp, hazed by the beam in front of them and graded
-// like the plate. A small steering model swims them as a loose shoal in the film's fish bounds: they move along their
-// heading (no sideways slide), burst and coast, favour the beam, keep in front of the plate's surfaces, come to food
-// and dart from a tap.
+// like the plate. Idle, they swim the reference clip's own shoal (assets/shoal.json: the film's baked 240-frame plan,
+// replayed in time). Food or a tap hands them to a small steering model (burst and coast, the beam, the plate's
+// surfaces, food, the dart); when that is over each fish swims back to where its plan has got to and blends into it.
 import * as THREE from 'three';
 import { LIGHT_GLSL } from './light.js';
 
 const N = 10;
 const TL = 0.021;                      // total length (m), ember.py SL 16.5 mm
 const SLm = 0.0165;
+export const LOOK = { pow: 0.55, pale: 0.0, haze: 0.5, fill: 1.0, light: 0.85, alpha: 0.9 };
 
 export function makeFishMeshes(fishJson, U) {
   const nv = fishJson.s.length;
@@ -59,28 +60,40 @@ export function makeFishMeshes(fishJson, U) {
       vCol = aCol; vPart = aPart; vTint = aWave.w;
       gl_Position = projectionMatrix * viewMatrix * wp;
     }`;
+  // look constants, fitted to the clip by tools/compare.py: x pow toward pale, y its share, z haze wash, w shade fill
   const frag = (isFin) => /* glsl */`
     ${LIGHT_GLSL}
+    const vec4 FISH = vec4(${LOOK.pow.toFixed(3)}, ${LOOK.pale.toFixed(3)}, ${LOOK.haze.toFixed(3)}, ${LOOK.fill.toFixed(3)});
+    const float FISH_E = ${LOOK.light.toFixed(3)}; const float FISH_A = ${LOOK.alpha.toFixed(3)};
     varying vec3 vP; varying vec3 vN; varying vec4 vCol; varying float vPart; varying float vTint;
     void main() {
       vec3 N = normalize(vN); vec3 V = normalize(uEye - vP);
       if (dot(N, V) < 0.0) N = -N;
-      vec3 Ld; vec3 E = lampIrr(vP, Ld) * 0.7;   // GUESS: a see-through 2 cm fish returns less than a solid one
-      vec3 alb = vCol.rgb * mix(vec3(1.0), vec3(1.0, 0.86, 0.72), vTint);
+      vec3 Ld; vec3 E = lampIrr(vP, Ld) * FISH_E;
+      vec3 alb = vCol.rgb;
+      // fins: the film's fin membrane between its base and lobe colours (the mesh carries no colour for them)
+      if (vPart > 0.5 && vPart < 4.5) alb = vec3(0.88, 0.42, 0.12);
+      alb *= vec3(1.0, vTint, vTint > 0.945 ? 0.85 : 0.75);
+      // the clip's fish are paler than the film model's fifth-pass orange: pale apricot in the light, dull brown-orange
+      // in shade (tools/video_stats.py, median colours by distance from the beam)
+      alb = mix(alb, pow(alb, vec3(FISH.x)), FISH.y);
+      alb.b = max(alb.b, alb.g * 0.4);       // the clip's fish are apricot, not pure orange: a little blue in the body
       float ndl = dot(N, Ld);
-      float wrap = max(ndl * 0.65 + 0.35, 0.0);
-      // light through the clear flesh (the film's skin is part transparent over an orange volume): orange, from behind
-      float through = (0.45 + 0.55 * max(-ndl, 0.0)) * vCol.a * 0.9;
-      float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-      // GUESS: bounce light in the clearing, so fish out of the beam read as dim shapes, as in the film
-      vec3 amb = vec3(0.010, 0.015, 0.012);
-      vec3 col = alb * (E * (wrap + through * alb) / PI + amb) + E * rim * 0.06 * alb;
-      if (vPart > 4.5) col = vec3(0.02, 0.015, 0.012) * (E / PI + amb) + E * 0.02 * pow(max(dot(reflect(-Ld, N), V), 0.0), 20.0);
-      col += hazeTo(vP);
+      // lit from above: the back takes the lamp, the belly falls off softly
+      float wrap = max(ndl * 0.7 + 0.3, 0.0);
+      float through = 0.3 * vCol.a;          // light through the clear flesh, any side
+      float nv = max(dot(N, V), 0.0);
+      vec3 amb = vec3(0.012, 0.016, 0.013) * FISH.w;
+      vec3 col = alb * (E * (wrap + through * alb) / PI + amb);
+      if (vPart > 4.5) col = vec3(0.03, 0.022, 0.016) * (E / PI + amb);
+      // the beam's haze between the eye and the fish washes it toward the beam's cool white
+      col += hazeTo(vP) * FISH.z;
       vec3 disp = gradeLin(col, liftAt(vP));
-      ${isFin ? 'float a = 0.30 + 0.45 * smoothstep(0.05, 0.6, length(E) * 0.05); gl_FragColor = vec4(disp, a);' : 'gl_FragColor = vec4(disp, 1.0);'}
+      // see-through, soft at the outline: the silhouette fades over the last part of the curve
+      float edge = smoothstep(0.0, 0.22, nv);
+      ${isFin ? 'float a = (0.30 + 0.35 * smoothstep(0.05, 0.6, length(E) * 0.05)) * edge; gl_FragColor = vec4(disp, a);' : 'gl_FragColor = vec4(disp, FISH_A * edge);'}
     }`;
-  const matBody = new THREE.ShaderMaterial({ uniforms: U, vertexShader: vert, fragmentShader: frag(false) });
+  const matBody = new THREE.ShaderMaterial({ uniforms: U, vertexShader: vert, fragmentShader: frag(false), transparent: true });
   const matFin = new THREE.ShaderMaterial({ uniforms: U, vertexShader: vert, fragmentShader: frag(true), transparent: true, depthWrite: false, side: THREE.DoubleSide });
   const meshBody = new THREE.InstancedMesh(geoWith(body), matBody, N);
   const meshFin = new THREE.InstancedMesh(geoWith(fins), matFin, N);
@@ -96,8 +109,9 @@ const v3 = () => [0, 0, 0];
 const len = (a) => Math.hypot(a[0], a[1], a[2]);
 
 export class Shoal {
-  constructor(cam, surfaceAt, motion) {
-    this.cam = cam; this.surfaceAt = surfaceAt; this.motion = motion;
+  constructor(cam, surfaceAt, motion, plan) {
+    this.cam = cam; this.surfaceAt = surfaceAt; this.motion = motion; this.plan = plan;
+    this.pt = 0;
     const [lo, hi] = cam.fish_bounds;
     this.lo = lo; this.hi = hi;
     const L = cam.lamp; this.LP = L.pos; const d = L.dir; const dn = Math.hypot(...d); this.LD = d.map((x) => x / dn);
@@ -114,10 +128,56 @@ export class Shoal {
         cruise: 0.6 + r() * 1.2,          // L/s, ember README: cruise 0.6-1.8 L/s
         zPref: lo[2] + 0.06 + r() * (hi[2] - lo[2] - 0.10), seed: r() * 100, burstT: r() * 2, beamWant: 0, beamT: 4 + r() * 10,
         target: null, react: 0, dart: 0, dartDir: null, regroup: 0, eatPause: 0,
+        mode: 'plan', w: 1, calm: 0, bendV: 0,
       });
+      const pf = plan.fish[i];
+      this.fish[i].size = pf.scale;
+      this.fish[i].tint = pf.tint;
     }
+    this.fish.forEach((f, i) => this.applyPlan(f, i, 1));
     this.flakes = [];
     this.t = 0;
+  }
+
+  // the plan at time t (s): linear between its 24 fps frames; yaw carries its whole turns from loop to loop
+  sample(i, t) {
+    const P = this.plan.P, S = this.plan.stride, pf = this.plan.fish[i], a = pf.f;
+    const fl = t * this.plan.fps, k0 = Math.floor(fl), u = fl - k0;
+    const loop = Math.floor(k0 / P), k = k0 - loop * P, k1 = k + 1;
+    const o = new Array(9);
+    for (let c = 0; c < 9; c++) {
+      const v0 = a[k * S + c];
+      let v1 = k1 < P ? a[k1 * S + c] : a[c];
+      if (c === 3 && k1 >= P) v1 += pf.yaw_off;
+      o[c] = v0 + (v1 - v0) * u;
+    }
+    o[3] += loop * pf.yaw_off;
+    return o;
+  }
+
+  applyPlan(f, i, w) {
+    const o = this.sample(i, this.pt);
+    const amp = Math.hypot(o[6], o[7]), ph = Math.atan2(-o[7], o[6]);
+    if (w >= 1) {
+      const dt = 1 / 24, o2 = this.sample(i, this.pt + dt);
+      f.speed = Math.hypot(o2[0] - o[0], o2[1] - o[1], o2[2] - o[2]) / dt;
+      f.p = [o[0], o[1], o[2]]; f.yaw = o[3]; f.pitch = o[4]; f.bank = o[5];
+      f.amp = amp; f.phase = ph; f.bendV = o[8];
+      return;
+    }
+    const e = w * w * (3 - 2 * w);           // blend the steering pose into the plan's
+    for (let a = 0; a < 3; a++) f.p[a] += (o[a] - f.p[a]) * e;
+    let dy = o[3] - f.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); f.yaw += dy * e;
+    f.pitch += (o[4] - f.pitch) * e; f.bank += (o[5] - f.bank) * e;
+    let dp = ph - f.phase; dp = Math.atan2(Math.sin(dp), Math.cos(dp)); f.phase += dp * e;
+    f.amp += (amp - f.amp) * e; f.bendV += (o[8] - f.bendV) * e;
+  }
+
+  release(f) { if (f.mode !== 'free') { f.mode = 'free'; f.w = 0; f.calm = 0; f.yawRate = 0; f.bendS = f.bendV / 1.6; } }
+
+  seek(t) {
+    this.pt = t; this.flakes = [];
+    this.fish.forEach((f, i) => { f.mode = 'plan'; f.w = 1; f.dart = 0; f.regroup = 0; f.react = 0; f.eatPause = 0; this.applyPlan(f, i, 1); });
   }
 
   beamXY(z) {           // the lamp axis at height z
@@ -132,7 +192,7 @@ export class Shoal {
         p: [x + (r() - 0.5) * 0.014, y + (r() - 0.5) * 0.012, 0.372 - r() * 0.008], vz: -(0.006 + r() * 0.004),
         ph: r() * 6.28, size: 0.6 + r() * 0.6, rest: 0, alive: true, age: 0 });
     }
-    for (const f of this.fish) { f.react = 0.25 + this.r() * 1.2; }
+    for (const f of this.fish) { this.release(f); f.react = 0.25 + this.r() * 1.2; }
   }
 
   startle(P) {
@@ -140,6 +200,7 @@ export class Shoal {
       const dx = f.p[0] - P[0], dy = f.p[1] - P[1], dz = f.p[2] - P[2];
       const d = Math.hypot(dx, dy, dz);
       if (d < 0.09) {
+        this.release(f);
         let dir = [dx / (d + 1e-6), dy / (d + 1e-6), dz / (d + 1e-6) * 0.4];
         dir[0] += (this.r() - 0.5) * 0.5; dir[1] += (this.r() - 0.5) * 0.5;
         const n = len(dir); dir = dir.map((x) => x / n);
@@ -152,7 +213,7 @@ export class Shoal {
   step(dt) {
     const M = this.motion.value;               // 1, or slower for prefers-reduced-motion
     dt *= M;
-    this.t += dt;
+    this.t += dt; this.pt += dt;
     const { lo, hi } = this;
     const F = this.cam.forward;
     // ---- food
@@ -173,7 +234,12 @@ export class Shoal {
     this.flakes = this.flakes.filter((k) => k.alive);
     const live = this.flakes.filter((k) => (!k.rest || k.rest < 8) && k.p[2] < hi[2] + 0.005);
 
-    for (const f of this.fish) {
+    this.fish.forEach((f, i) => {
+      if (f.mode === 'plan') { this.applyPlan(f, i, 1); return; }
+      // free: once there is no food to chase and the dart is over, swim back to the plan, then blend into it
+      if (!live.length && f.dart <= 0 && f.regroup <= 0 && f.eatPause <= 0) f.calm += dt; else f.calm = 0;
+      if (f.mode === 'free' && f.calm > 1.5) f.mode = 'return';
+      if (f.mode !== 'free' && (live.length || f.dart > 0)) { f.mode = 'free'; f.w = 0; }
       const Ls = TL * f.size;
       const des = v3();              // desired direction (unnormalised), and a desired speed in m/s
       let want = f.cruise * Ls;
@@ -227,6 +293,14 @@ export class Shoal {
         }
       }
       if (f.eatPause > 0) { f.eatPause -= dt; want *= 0.4; }
+      if (f.mode !== 'free') {                 // back to the plan: head for where it has got to
+        const o = this.sample(i, this.pt);
+        const dx = o[0] - f.p[0], dy = o[1] - f.p[1], dz = o[2] - f.p[2], d = Math.hypot(dx, dy, dz);
+        const w = 5.0;
+        des[0] += dx / (d + 1e-5) * w; des[1] += dy / (d + 1e-5) * w; des[2] += dz / (d + 1e-5) * w;
+        want = Math.max(f.cruise * Ls, Math.min(3.0 * Ls, d * 1.5));
+        if (d < 0.012 && f.mode === 'return') f.mode = 'blend';
+      }
       // bounds: soft walls 1.4 cm inside the box
       const m = 0.014;
       for (let a = 0; a < 3; a++) {
@@ -281,7 +355,13 @@ export class Shoal {
       const bT = Math.max(-1, Math.min(1, f.yawRate / 3.8));
       f.bendS += (bT - f.bendS) * Math.min(1, 10 * dt);
       f.bank += (-0.25 * bT - f.bank) * Math.min(1, 4 * dt);
-    }
+      f.bendV = f.bendS * 1.6;
+      if (f.mode === 'blend') {
+        f.w = Math.min(1, f.w + dt / 1.5);
+        this.applyPlan(f, i, f.w);
+        if (f.w >= 1) { f.mode = 'plan'; this.applyPlan(f, i, 1); }
+      }
+    });
   }
 
   write(meshes) {
@@ -292,7 +372,7 @@ export class Shoal {
       q.setFromEuler(e); s.setScalar(f.size); p.set(...f.p);
       m.compose(p, q, s);
       meshes.meshBody.setMatrixAt(i, m);
-      w[4 * i] = f.phase; w[4 * i + 1] = f.amp; w[4 * i + 2] = f.bendS * 1.6; w[4 * i + 3] = f.tint;
+      w[4 * i] = f.phase; w[4 * i + 1] = f.amp; w[4 * i + 2] = f.bendV; w[4 * i + 3] = f.tint[1];
     });
     meshes.meshBody.instanceMatrix.needsUpdate = true;
     meshes.inst.aWave.needsUpdate = true;

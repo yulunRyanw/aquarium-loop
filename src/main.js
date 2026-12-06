@@ -20,25 +20,39 @@ const LEAN_X = 0.025, LEAN_Z = 0.015, LEAN_DOWN = 0.010;
 const RT_W = 540, RT_H = 960;
 // the front-only page's grain, fitted to the clip there, scaled here to the clip's high-passed grain in the beam and
 // its frame-to-frame correlation. the scales.
-const GRAIN = { slow: 0.056 * 0.25, fresh: 0.031 * 0.8, chroma: 0.010 * 0.5 };
+const GRAIN = { slow: 0.056 * 0.1, fresh: 0.031 * 1.0, chroma: 0.010 * 0.5 };
 const FISH_BLUR = '0.70';
 const MARCH = 32;                     // steps through the water per pixel for the beam (drawn at a third of the size)
 const SC_W = 180, SC_H = 320;         // the beam's scatter is drawn at a third of the size and blurred (it has no fine detail)
 // the beam as the film's water gives it: what scatters once (a narrow blur: the lens and the march's jitter), plus a
 // wide halo standing in for the light the water scatters many times. the widths and the halo's share, fitted
 // to the clip's beam profiles.
-const BEAM = { near: 1.0, wide: 9.0, kNear: 0.62, kWide: 0.45 };
+const BEAM = { near: 1.0, wide: 9.0, kNear: 0.70, kWide: 0.45 };
+// the lamp's profile in the water (core and shoulder widths in degrees, the shoulder's and the skirt's shares): the
+// film's (6 and 14 deg, 0.09 skirt) gives a column 12-18 px wider than the clip's; fitted to the clip's widths and its
+// even top (what the film's water takes off the edges of the cone, which single scattering leaves on)
+const BEAM_PROF = [7, 10, 0.75, 0.04];
+// the column as the clip shows it sits about 15 px left of where the lamp's axis puts it, and is even across: the
+// scatter's own lamp place, moved along x (metres), and its strength, fitted to the clip's profiles at three heights
+const BEAM_SHIFT = [-0.006, 0, 0], BEAM_LI = 0.93;
+// what the surface's total reflection keeps, seen through the ceiling's openings (water to air, steep)
+const MIRROR = 0.9;
+// what the gaps behind the fern show (linear): the lit water turned back by the surface, fitted to the clip's
+// grey there
+const GAP = [0.0040, 0.0047, 0.0043];
 // the film's frames are a denoised path-traced render: no pixel-sized sparkle on the moss and the sand. The surfaces
 // are softened by a small Gaussian before the water. sigma, fitted to the fine-detail measure.
 const SOFT = 0.5;                     // used where the map is not (the debug orbit and ?nosoftmap)
-const SOFT_RANGE = [0.3, 0.8];        // assets/soft.png's 0 and 255
-// the still's light over the film's (the water surface, hidden in the still, takes its share in the film)
+const SOFT_RANGE = [0.3, 2.0];        // assets/soft.png's 0 and 255
+// the still's light over the film's: an exposure fitted to the clip (a still with the water surface in matches one without)
 const STILL_K = 0.88;
 // the film's depth of field: the projected still already holds it (Cycles rendered it with the film camera's lens),
 // so the page adds none (DOF_K 0 skips the pass; DOF_K scales its blur circles).
 const DOF_K = 0.0;
 const CULL_PX = 3;                    // the front view draws a tuft only if it covers this many pixels at twice the size
-const SHADOW_W = 512, SHADOW_W_BLUR = 5.0;   // the wide-edged shadow map (in its own texels)
+// the wide-edged shadow map (in its own texels), used whole in the water (uPenK): the static shadows of the leaves
+// cut lines into the column that the film's swaying leaves and soft lamp do not; blur and share fitted.
+const SHADOW_W = 512, SHADOW_W_BLUR = 25.0, PEN_K = 0.05;
 const SHADOW = 2048;                  // the lamp's shadow map, and its blur (texels): about the 2 cm lens's soft edge
 const SHADOW_BLUR = 8.0;
 
@@ -68,6 +82,8 @@ async function main() {
 
   // ---- the tank
   const WU = waterUniforms(S);
+  WU.uLProf.value.set(BEAM_PROF[0] * Math.PI / 180, BEAM_PROF[1] * Math.PI / 180, BEAM_PROF[2], BEAM_PROF[3]);
+  WU.uPenK.value = PEN_K; WU.uWispK.value = 0;     // a smooth column: no static wisps in the plume
   const tank = makeTankMeshes(T, WU);
   const scene = new THREE.Scene(); scene.add(tank);
   const camera = new THREE.PerspectiveCamera();
@@ -87,11 +103,15 @@ async function main() {
     camera.updateMatrixWorld();
     camera.projectionMatrix.makePerspective((cx - hw) * k, (cx + hw) * k, (cz + hh) * k, (cz - hh) * k, near, far);
     camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+    // how far from the film's place: what the film's camera did not see shows its stored light only as the eye leaves it
+    const r = Math.hypot(lean.x / LEAN_X, lean.z / LEAN_Z);
+    tank.userData.U.uLeanW.value = THREE.MathUtils.smoothstep(r, 0.1, 0.6);
   }
   let controls = null;
   if (ORBIT) {
     controls = new OrbitControls(camera, canvas);
     controls.target.set(0.225, 0.15, 0.20); controls.update();
+    tank.userData.U.uLeanW.value = 1;
   }
 
   // ---- the lamp's shadow: distance and distance squared from the lamp, blurred (a variance shadow map). Once: the
@@ -123,6 +143,7 @@ async function main() {
     fragmentShader: `uniform sampler2D tSrc; uniform float uPx; varying vec2 vUv;
       void main() { vec4 s = vec4(0.0); for (int y = 0; y < 2; y++) for (int x = 0; x < 2; x++) s += texture2D(tSrc, vUv + (vec2(float(x), float(y)) - 0.5) * 2.0 * uPx); gl_FragColor = s * 0.25; }`,
     depthTest: false, depthWrite: false });
+  const tune = { shW: SHADOW_W_BLUR };
   function shadowPass() {
     tank.userData.setDepth(true);
     renderer.setClearColor(0xffffff, 1);
@@ -132,7 +153,7 @@ async function main() {
     blur2(rtSh, rtShB, rtSh, SHADOW, SHADOW, SHADOW_BLUR);
     WU.uShadow.value = rtSh.texture;
     downMat.uniforms.tSrc.value = rtSh.texture; pass(downMat, rtShW);
-    blur2(rtShW, rtShW2, rtShW, SHADOW_W, SHADOW_W, SHADOW_W_BLUR);
+    blur2(rtShW, rtShW2, rtShW, SHADOW_W, SHADOW_W, tune.shW);
     WU.uShadowW.value = rtShW.texture;
   }
 
@@ -198,17 +219,57 @@ async function main() {
       }`,
     depthTest: false, depthWrite: false,
   });
+  scatMat.uniforms.uLP = { value: WU.uLP.value.clone().add(new THREE.Vector3(...BEAM_SHIFT)) };
+  scatMat.uniforms.uLI = { value: WU.uLI.value * BEAM_LI };
   // full size: the surfaces seen through the water (its loss along the view ray), plus the scatter, blurred narrow and wide
   const waterMat = new THREE.ShaderMaterial({
     uniforms: Object.assign(camU(), { tCol: { value: rtSoft.texture }, tScN: { value: rtScN.texture }, tScW: { value: rtScW.texture },
-      uK: { value: new THREE.Vector2(BEAM.kNear, BEAM.kWide) } }, WU),
+      uK: { value: new THREE.Vector2(BEAM.kNear, BEAM.kWide) }, uPx: { value: new THREE.Vector2(1 / RT_W, 1 / RT_H) },
+      uStill: tank.userData.U.uStill, uStillRange: tank.userData.U.uStillRange, uStillK: tank.userData.U.uStillK, uLeanW: tank.userData.U.uLeanW }, WU),
     vertexShader: FSQ_VS,
     fragmentShader: /* glsl */`
       ${WATER_GLSL}
       ${RAY_GLSL}
-      uniform sampler2D tCol, tScN, tScW; uniform vec2 uK;
+      uniform sampler2D tCol, tScN, tScW, uStill; uniform vec2 uK, uPx, uStillRange; uniform float uStillK, uLeanW;
       void main() {
-        vec3 surf = texture2D(tCol, vUv).rgb;
+        // the softened surfaces, premultiplied by their coverage: what they leave uncovered (a gap, and a leaf's soft
+        // edge over it) shows what lies beyond
+        vec4 sv = texture2D(tCol, vUv);
+        vec3 surf = sv.rgb, bg = vec3(0.0);
+        // beyond a gap the view goes up and meets the surface from below, which turns it back into the lit water (total
+        // reflection): a dim grey of the water's own colour, where that meeting is inside the tank
+        {
+          vec4 v = uInvProj * vec4(vUv * 2.0 - 1.0, 1.0, 1.0); v /= v.w;
+          vec3 dir = normalize((uCamW * v).xyz - uEye);
+          if (dir.z > 0.01) {
+            vec3 S = uEye + dir * ((uWater - uEye.z) / dir.z);
+            float inside = smoothstep(0.02, 0.04, S.y) * step(0.0, S.x) * step(S.x, 0.45) * step(S.y, 0.30);
+            // seen from the film's place, where the film's fuller leaflets cover the gap, the film's picture
+            vec3 v = texture2D(uStill, vec2(vUv.x, 1.0 - vUv.y)).rgb;
+            vec3 sc = uStillK * max(exp2(v * (uStillRange.y - uStillRange.x) + uStillRange.x) - exp2(uStillRange.x), 0.0);
+            vec3 g = vec3(${GAP.map((x) => x.toFixed(5)).join(', ')});
+            bg = max(g, sc * (1.0 - uLeanW)) * inside;
+          }
+        }
+        surf += (1.0 - sv.a) * bg;
+        // through the openings in the ceiling the view meets the surface from below, which mirrors what is under it
+        // (total reflection): the growth just below the opening's lower edge, at the same distance again
+        // (an opening: empty here or beside, with the ceiling on both sides along the row)
+        if (vUv.y > 0.95) {
+          float e = 0.0;
+          for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) e = max(e, step(1.0, texture2D(tDepth, vUv + vec2(float(i), float(j)) * uPx).r));
+          bool l = false, r = false;
+          for (int i = 2; i <= 60; i++) {
+            l = l || texture2D(tDepth, vUv - vec2(float(i) * uPx.x, 0.0)).r < 1.0;
+            r = r || texture2D(tDepth, vUv + vec2(float(i) * uPx.x, 0.0)).r < 1.0;
+          }
+          if (e > 0.0 && l && r) {
+            for (int j = 2; j <= 60; j++) {
+              vec2 q = vUv - vec2(0.0, float(j) * uPx.y);
+              if (texture2D(tDepth, q).r < 1.0 && texture2D(tDepth, q - vec2(0.0, uPx.y)).r < 1.0) { surf = texture2D(tCol, vUv - vec2(0.0, float(2 * j + 1) * uPx.y)).rgb * ${MIRROR.toFixed(2)}; break; }
+            }
+          }
+        }
         vec3 dir; float t0, t1; vec3 Tc = vec3(1.0);
         if (waterSpan(vUv, dir, t0, t1)) {
           float ds = (t1 - t0) / 8.0; vec3 od = vec3(0.0);
@@ -232,16 +293,23 @@ async function main() {
   const softTex = new THREE.Texture(imSoft); softTex.flipY = false; softTex.colorSpace = THREE.NoColorSpace; softTex.generateMipmaps = false;
   softTex.minFilter = softTex.magFilter = THREE.LinearFilter; softTex.needsUpdate = true;
   const softMat = new THREE.ShaderMaterial({ uniforms: { tSrc: { value: null }, tSig: { value: softTex }, uDir: { value: new THREE.Vector2() },
-      uR: { value: new THREE.Vector2(...SOFT_RANGE) }, uFlat: { value: -1 } }, vertexShader: FSQ_VS,
-    fragmentShader: `uniform sampler2D tSrc, tSig; uniform vec2 uDir, uR; uniform float uFlat; varying vec2 vUv;
+      uR: { value: new THREE.Vector2(...SOFT_RANGE) }, uFlat: { value: -1 }, tDepth: { value: depthTex }, uFirst: { value: 1 } }, vertexShader: FSQ_VS,
+    // the first pass weighs the surfaces only (an empty pixel adds nothing, so a leaf's edge does not darken toward
+    // the empty black): it writes the softened colour premultiplied by its coverage, and the coverage in alpha
+    fragmentShader: `uniform sampler2D tSrc, tSig, tDepth; uniform vec2 uDir, uR; uniform float uFlat, uFirst; varying vec2 vUv;
       void main() { float sg = uFlat > 0.0 ? uFlat : mix(uR.x, uR.y, texture2D(tSig, vec2(vUv.x, 1.0 - vUv.y)).r);
         vec4 s = vec4(0.0); float wt = 0.0;
-        for (int i = -3; i <= 3; i++) { float w = exp(-0.5 * float(i * i) / (sg * sg)); s += texture2D(tSrc, vUv + uDir * float(i)) * w; wt += w; }
+        for (int i = -5; i <= 5; i++) {
+          float w = exp(-0.5 * float(i * i) / (sg * sg)); vec2 u = vUv + uDir * float(i);
+          vec4 t = texture2D(tSrc, u);
+          if (uFirst > 0.5) t = texture2D(tDepth, u).r < 1.0 ? vec4(t.rgb, 1.0) : vec4(0.0);
+          s += t * w; wt += w;
+        }
         gl_FragColor = s / wt; }`, depthTest: false, depthWrite: false });
   function soften() {
     softMat.uniforms.uFlat.value = stats.soft ?? (ORBIT || Q.has('nosoftmap') ? SOFT : -1);
-    softMat.uniforms.tSrc.value = rtScene.texture; softMat.uniforms.uDir.value.set(1 / RT_W, 0); pass(softMat, rtSoftT);
-    softMat.uniforms.tSrc.value = rtSoftT.texture; softMat.uniforms.uDir.value.set(0, 1 / RT_H); pass(softMat, rtSoft);
+    softMat.uniforms.uFirst.value = 1; softMat.uniforms.tSrc.value = rtScene.texture; softMat.uniforms.uDir.value.set(1 / RT_W, 0); pass(softMat, rtSoftT);
+    softMat.uniforms.uFirst.value = 0; softMat.uniforms.tSrc.value = rtSoftT.texture; softMat.uniforms.uDir.value.set(0, 1 / RT_H); pass(softMat, rtSoft);
   }
   function waterPass() {
     mark('soften');
@@ -517,6 +585,7 @@ async function main() {
     rtId.dispose();
   }
   if (!ORBIT) cullHidden();
+  const filmZ = {};
   // ---- the film's still, projected from the film's camera; its depth picture decides what that camera saw
   const TU = tank.userData.U;
   TU.uStill.value = stillTex; TU.uFE.value.copy(E0); TU.uFR.value.set(...cam.right); TU.uFU.value.copy(Up); TU.uFF.value.copy(F);
@@ -528,7 +597,7 @@ async function main() {
     TU.uDepthMode.value = 1; TU.uSwOn.value = 0; tank.userData.setDepth(true);
     renderer.setRenderTarget(rtZ); renderer.clear(); renderer.render(scene, filmCam);
     tank.userData.setDepth(false); TU.uDepthMode.value = 0; TU.uSwOn.value = 1;
-    TU.uFilmZ.value = rtZ.texture; TU.uUseStill.value = Q.has('nostill') ? 0 : 1;
+    TU.uFilmZ.value = rtZ.texture; filmZ.rt = rtZ; TU.uUseStill.value = Q.has('nostill') ? 0 : 1;
   }
   // measurement (with ?cap): GPU time of whole frames (EXT_disjoint_timer_query_webgl2), which the browser's frame pacing and a
   // hidden pane do not touch; and wall time over n frames with a finish after each
@@ -599,7 +668,10 @@ async function main() {
   };
   stats.lean = (x, z) => { lean.x = lean.tx = x; lean.z = lean.tz = z; setView(); draw(); };
   stats.tap = tap;
-  stats.parts = { renderer, rtLin, rtGrade, tank, draw, shadowPass, waterMat, scatMat, dofMat, BEAM };
+  stats.filmZ = (x0, x1, y0, y1) => { const w = x1 - x0, h = y1 - y0, b = new Float32Array(w * h * 4);
+    renderer.readRenderTargetPixels(filmZ.rt, x0, RT_H - y1, w, h, b); const o = []; for (let i = 0; i < w * h; i++) o.push(b[4 * i]); return o; };
+  stats.tune = tune;
+  stats.parts = { grainMat, renderer, rtLin, rtGrade, tank, draw, shadowPass, waterMat, scatMat, dofMat, BEAM };
   canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); cancelAnimationFrame(raf); });
   canvas.addEventListener('webglcontextrestored', () => location.reload());
   document.addEventListener('visibilitychange', () => {

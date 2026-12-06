@@ -122,12 +122,12 @@ export function waterUniforms(S) {
     uHz: { value: new THREE.Vector4(H.haze, H.front, H.top, H.plume) },
     uHz2: { value: new THREE.Vector3(Math.tan(H.plume_deg * Math.PI / 180), H.g, 1.0) },
     uHzCol: { value: new THREE.Vector3(...H.color) }, uAbs: { value: new THREE.Vector3(...H.absorb) },
-    uWater: { value: S.water }, uGoboAmp: { value: S.gobo_amp }, uMotion: { value: 1 },
+    uWater: { value: S.water }, uGoboAmp: { value: S.gobo_amp }, uMotion: { value: 1 }, uWispK: { value: 1 },
   };
 }
 
 export const WATER_GLSL = /* glsl */`
-uniform float uT, uWater, uGoboAmp, uLI, uShTan, uMotion, uPenK;
+uniform float uT, uWater, uGoboAmp, uLI, uShTan, uMotion, uPenK, uWispK;
 uniform vec3 uLP, uLD, uLB1, uLB2, uGA, uGB, uLC, uHzCol, uAbs, uHz2;
 uniform vec4 uLProf, uHz;
 uniform sampler2D uShadow, uShadowW;
@@ -193,7 +193,7 @@ float topF(float z) { return 1.0 - (1.0 - uHz.z) * smoothstep(uWater - 0.09, uWa
 // the haze density (scattering per metre), as the film's water volume; wisp: the plume's static noise
 float hazeDens(vec3 P, bool wisp) {
   float fr = uHz.y + (1.0 - uHz.y) * smoothstep(0.03, 0.15, P.y);
-  float w = wisp ? (0.5 + vnz(P * 22.0)) : 1.0;
+  float w = wisp ? mix(1.0, 0.5 + vnz(P * 22.0), uWispK) : 1.0;
   return uHz.x * fr * topF(P.z) * (1.0 + uHz.w * plumeG(P) * w);
 }
 // what is left of the lamp's light after the water between the surface and P (absorption, and the haze and the
@@ -280,7 +280,7 @@ void main() {
 // light over this side's), a solid's open edge its dark inside (x = 0). y: coverage, for the see-through strands.
 const SURF_FS = /* glsl */`
 ${WATER_GLSL}
-uniform sampler2D uStill, uFilmZ; uniform vec3 uFE, uFR, uFU, uFF; uniform vec2 uFT, uStillRange; uniform float uUseStill, uStillK;
+uniform sampler2D uStill, uFilmZ; uniform vec3 uFE, uFR, uFU, uFF; uniform vec2 uFT, uStillRange; uniform float uUseStill, uStillK, uLeanW;
 varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp;
 void main() {
   vec3 c = vL * (gl_FrontFacing ? 1.0 : vLbOp.x) * vA; float op = vLbOp.y; bool seen = false;
@@ -291,10 +291,17 @@ void main() {
       // the farthest of the 3 x 3 nearest depths: the sway moves a leaf a little off where the film's camera saw it
       vec2 zu = 0.5 + 0.5 * q, zp = 1.0 / vec2(textureSize(uFilmZ, 0)); float zm = 0.0, z0 = 1e9;
       for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { float t = texture2D(uFilmZ, zu + vec2(float(i), float(j)) * zp).r; zm = max(zm, t); z0 = t > 0.0 ? min(z0, t) : z0; }
-      if (z0 > 1e8 || z <= zm + 0.02 + 0.05 * z) {
-        vec3 v = texture2D(uStill, vec2(0.5 + 0.5 * q.x, 0.5 - 0.5 * q.y)).rgb;
-        c = uStillK * max(exp2(v * (uStillRange.y - uStillRange.x) + uStillRange.x) - exp2(uStillRange.x), 0.0);
-        op = 1.0; seen = true;   // the still already holds a strand's share over what is behind it
+      vec3 v = texture2D(uStill, vec2(0.5 + 0.5 * q.x, 0.5 - 0.5 * q.y)).rgb;
+      vec3 sc = uStillK * max(exp2(v * (uStillRange.y - uStillRange.x) + uStillRange.x) - exp2(uStillRange.x), 0.0);
+      if (z0 > 1e8) {
+        // the film's camera saw nothing here (the gap between leaflets at rest): a leaf the sway brings in keeps
+        // its stored light
+      } else if (z <= zm + 0.02 + 0.05 * z) {
+        c = sc; op = 1.0; seen = true;   // the still already holds a strand's share over what is behind it
+      } else if (uLeanW < 1.0) {
+        // hidden from the film's camera behind something nearer (most often a fern leaflet, which the page's lighter
+        // mesh draws thinner than the film's): seen from the film's place, the film's picture is still the answer
+        c = mix(sc, c, uLeanW); seen = uLeanW < 0.5;
       }
     }
   }
@@ -317,7 +324,7 @@ void main() {
 export function makeTankMeshes(T, WU) {
   const swU = { uSwT: { value: 0 }, uSwOn: { value: 1 }, uDepthMode: { value: 0 }, uStill: { value: null }, uFilmZ: { value: null }, uUseStill: { value: 0 },
     uFE: { value: new THREE.Vector3() }, uFR: { value: new THREE.Vector3() }, uFU: { value: new THREE.Vector3() }, uFF: { value: new THREE.Vector3() },
-    uFT: { value: new THREE.Vector2() }, uStillRange: { value: new THREE.Vector2(-14, 3) }, uStillK: { value: 1 } };
+    uFT: { value: new THREE.Vector2() }, uStillRange: { value: new THREE.Vector2(-14, 3) }, uStillK: { value: 1 }, uLeanW: { value: 0 } };
   const U = Object.assign({}, WU, swU);
   const mk = (vs, fs) => new THREE.ShaderMaterial({ uniforms: U, vertexShader: vs, fragmentShader: fs, side: THREE.DoubleSide, alphaToCoverage: fs === SURF_FS });
   const matS = mk(STATIC_VS, SURF_FS), depS = mk(STATIC_VS, DEPTH_FS);

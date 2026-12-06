@@ -11,9 +11,10 @@ import { FISH3D_GLSL } from './tank.js';
 const N = 10;
 const TL = 0.021;                      // total length (m); standard length 16.5 mm
 const SLm = 0.0165;
-export const LOOK = { pow: 0.55, pale: 0.0, haze: 0.5, fill: 1.0, light: 1.5, alpha: 0.9, wrap: [0.9, 0.1, 0.12] };
+export const LOOK = { pow: 0.38, pale: 0.9, haze: 0.6, fill: 2.0, light: 2.8, alpha: 0.9, wrap: [0.8, 0.35, 0.06], blue: 0.5, satMin: 0.40, orange: [1.0, 0.70, 0.42] };
 
 export function makeFishMeshes(fishJson, U) {
+  U.FISH = { value: new THREE.Vector4(LOOK.pow, LOOK.pale, LOOK.haze, LOOK.fill) }; U.FISH_E = { value: LOOK.light }; U.FISH_WRAP = { value: new THREE.Vector3(...LOOK.wrap) }; U.FISH_T = { value: new THREE.Vector4(...LOOK.orange, LOOK.satMin) };
   const nv = fishJson.s.length;
   const parts = fishJson.part;
   const body = [], fins = [];
@@ -66,9 +67,9 @@ export function makeFishMeshes(fishJson, U) {
   const frag = (isFin) => /* glsl */`
     ${LIGHT_GLSL}
     ${FISH3D_GLSL}
-    const vec4 FISH = vec4(${LOOK.pow.toFixed(3)}, ${LOOK.pale.toFixed(3)}, ${LOOK.haze.toFixed(3)}, ${LOOK.fill.toFixed(3)});
-    const float FISH_E = ${LOOK.light.toFixed(3)}; const float FISH_A = ${LOOK.alpha.toFixed(3)};
-    const vec3 FISH_WRAP = vec3(${LOOK.wrap.map((v) => v.toFixed(3)).join(', ')});
+    uniform vec4 FISH; uniform float FISH_E;
+    const float FISH_A = ${LOOK.alpha.toFixed(3)};
+    uniform vec3 FISH_WRAP; uniform vec4 FISH_T;
     varying vec3 vP; varying vec3 vN; varying vec4 vCol; varying float vPart; varying float vTint;
     void main() {
       if (gl_FragCoord.z > texture2D(uSceneDepth, gl_FragCoord.xy / uRes).r + 1e-6) discard;   // behind the tank
@@ -83,10 +84,10 @@ export function makeFishMeshes(fishJson, U) {
       // the clip's fish are paler than the film model's fifth-pass orange: pale apricot in the light, dull brown-orange
       // in shade
       alb = mix(alb, pow(alb, vec3(FISH.x)), FISH.y);
-      alb.b = max(alb.b, alb.g * 0.4);       // the clip's fish are apricot, not pure orange: a little blue in the body
+      alb.b = max(alb.b, alb.g * ${LOOK.blue.toFixed(2)});       // the clip's fish are apricot, not pure orange: a little blue in the body
       float ndl = dot(N, Ld);
       // lit from above: the back takes the lamp, the belly falls off softly
-      // harder than the 2D page's (0.7, 0.3) and less light through the flesh, fitted to the clip's top over belly
+      // a hard wrap and little light through the flesh, fitted to the clip's top over belly
       float wrap = max(ndl * FISH_WRAP.x + FISH_WRAP.y, 0.0);
       float through = FISH_WRAP.z * vCol.a;  // light through the clear flesh, any side
       float nv = max(dot(N, V), 0.0);
@@ -96,6 +97,10 @@ export function makeFishMeshes(fishJson, U) {
       // the beam's haze between the eye and the fish washes it toward the beam's cool white
       col += hazeTo(vP) * FISH.z;
       vec3 disp = gradeLin(col, liftAt(vP));
+      // never paler than the clip's fish: what falls under the floor goes to an even orange at the same peak (fitted so
+      // that, after the water and the grain, the body reads as the clip's 218, 167, 118)
+      float mx = max(max(disp.r, disp.g), disp.b), sat = (mx - min(min(disp.r, disp.g), disp.b)) / max(mx, 1e-4);
+      disp = mix(disp, mx * FISH_T.rgb, smoothstep(FISH_T.a + 0.12, FISH_T.a, sat) * step(vPart, 4.5));
       // see-through, soft at the outline: the silhouette fades over the last part of the curve
       float edge = smoothstep(0.0, 0.22, nv);
       ${isFin ? 'float a = (0.30 + 0.35 * smoothstep(0.05, 0.6, length(E) * 0.05)) * edge; gl_FragColor = vec4(disp, a);' : 'gl_FragColor = vec4(disp, FISH_A * edge);'}

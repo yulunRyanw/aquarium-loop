@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Aquarium</title>
 <style>
-html,body{margin:0;height:100%;overflow:hidden;background:#000}
+html,body{margin:0;height:100%;overflow:hidden;background:#000;touch-action:none}
 body{display:flex;justify-content:center;align-items:center}
 #view{display:block;outline:0;touch-action:none;opacity:0;transition:opacity 1.2s ease-out}
 #view.on{opacity:1}
@@ -19,7 +19,7 @@ body{display:flex;justify-content:center;align-items:center}
 </script>
 </head>
 <body>
-<canvas id="view" tabindex="0" role="img" aria-label="A small, dark aquarium seen through its front glass. A single beam of pale light falls through a gap in mossy rock and ferns onto a path of pale sand, full of soft drifting specks, and ten small apricot-orange fish swim slowly through it in twos and threes."></canvas>
+<canvas id="view" tabindex="0" role="img" aria-label="A small glass aquarium standing on a dark table, which can be turned a little by dragging or with the arrow keys. Inside, a single beam of pale light falls through a gap in mossy rock and ferns onto a path of pale sand, full of soft drifting specks, and ten small apricot-orange fish swim slowly through it. Tap, Enter or space drops food."></canvas>
 <script type="module" src="src/main.js"></script>
 </body>
 </html>

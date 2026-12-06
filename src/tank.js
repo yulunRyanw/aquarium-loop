@@ -278,11 +278,34 @@ void main() {
 // saw nothing (hidden behind something nearer in its depth map, or outside its frame) the stored vertex light stands
 // in: the light leaving the side the normal points to; seen from behind, a thin leaf shows its other side's (x: that
 // light over this side's), a solid's open edge its dark inside (x = 0). y: coverage, for the see-through strands.
+// granular noise: cells of 1/k metres, each its own brightness, softened at the edges
+const GRAIN_GLSL = /* glsl */`
+float hs2(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float grains(vec2 q, float k) { vec2 x = q * k, i = floor(x), f = fract(x);
+  float e = smoothstep(0.0, 0.25, min(min(f.x, f.y), min(1.0 - f.x, 1.0 - f.y)));
+  return hs2(i) * (0.45 + 0.55 * e); }`;
 const SURF_FS = /* glsl */`
 ${WATER_GLSL}
 uniform sampler2D uStill, uFilmZ; uniform vec3 uFE, uFR, uFU, uFF; uniform vec2 uFT, uStillRange; uniform float uUseStill, uStillK, uLeanW;
+uniform vec3 uClipLo, uClipHi; uniform sampler2D uTopMap, uTopZ; uniform vec2 uTopX; uniform float uCutOn;
 varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp;
+${GRAIN_GLSL}
+// The substrate pressed against the front pane (the set's own front face of the ground, below the film's frame): a
+// layer of dark soil under pale sand, lit only by the light that soaks down from the lit ground just behind the glass
+// (uTopMap: its light along x, and its height), fading over the first centimetre.
+vec3 cutFace(vec3 R) {
+  vec2 tu = vec2((R.x - uTopX.x) / (uTopX.y - uTopX.x), 0.5);
+  vec4 tp = vec4(texture2D(uTopMap, tu).rgb, texture2D(uTopZ, tu).z);
+  float dz = max(min(tp.a, 0.034) - R.z, 0.0);
+  float soil = 0.010 + 0.003 * vnz(vec3(R.x * 140.0, 1.7, 0.0)) + 0.0015 * vnz(vec3(R.x * 600.0, 4.2, 0.0));
+  float g = grains(R.xz, 2600.0), p = grains(R.xz + 3.1, 700.0);
+  vec3 alb = R.z < soil ? vec3(0.09, 0.075, 0.06) * (0.5 + g) : vec3(1.0, 0.94, 0.80) * (0.55 + 0.6 * g) * (0.75 + 0.5 * p);
+  // the light behind, over the sand's own colour there, soaking down
+  return tp.rgb * alb * exp(-dz / 0.012) * smoothstep(-0.001, 0.0005, tp.a - R.z);
+}
 void main() {
+  // the tank's panes: what lies outside them is not drawn
+  if (any(lessThan(vR, uClipLo)) || any(greaterThan(vR, uClipHi))) discard;
   vec3 c = vL * (gl_FrontFacing ? 1.0 : vLbOp.x) * vA; float op = vLbOp.y; bool seen = false;
   vec3 d = vR - uFE; float z = dot(d, uFF);
   if (uUseStill > 0.5 && z > 0.02) {
@@ -308,15 +331,19 @@ void main() {
   // the still holds the lamp's light as the film's camera saw it: only the water's loss on the way down is added
   // (the bake has neither); the moving dapple goes on the stored light only
   vec3 o = c * (seen ? lampT(vP) : surfLive(vP));
+  if (uCutOn > 0.5 && !seen && vR.y < 0.0012 && vR.z < 0.045) o = cutFace(vR);
   gl_FragColor = vec4(o == o ? clamp(o, 0.0, 64.0) : vec3(0.0), op);   // a stray tuft's stored light can be out of range
 }`;
 // depth pictures: uDepthMode 0, the distance from the lamp (its variance shadow map; see-through strands cast a share
-// of a shadow); 1, the depth along the film camera's axis (strands under half covering do not hide what is behind)
+// of a shadow); 1, the depth along the film camera's axis (strands under half covering do not hide what is behind);
+// 2, the surface's place
 const DEPTH_FS = /* glsl */`
-uniform vec3 uLP, uFE, uFF; uniform float uDepthMode;
+uniform vec3 uLP, uFE, uFF, uClipLo, uClipHi; uniform float uDepthMode;
 varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp;
 float hc(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
 void main() {
+  if (any(lessThan(vR, uClipLo)) || any(greaterThan(vR, uClipHi))) discard;
+  if (uDepthMode > 1.5) { if (vLbOp.y < 0.5) discard; gl_FragColor = vec4(vR, 1.0); return; }   // where the surface is
   if (uDepthMode > 0.5) { if (vLbOp.y < 0.5) discard; gl_FragColor = vec4(dot(vR - uFE, uFF), 0.0, 0.0, 1.0); return; }
   if (hc(gl_FragCoord.xy) > vLbOp.y) discard; float d = length(vP - uLP); gl_FragColor = vec4(d, d * d, 0.0, 1.0);
 }`;
@@ -324,7 +351,9 @@ void main() {
 export function makeTankMeshes(T, WU) {
   const swU = { uSwT: { value: 0 }, uSwOn: { value: 1 }, uDepthMode: { value: 0 }, uStill: { value: null }, uFilmZ: { value: null }, uUseStill: { value: 0 },
     uFE: { value: new THREE.Vector3() }, uFR: { value: new THREE.Vector3() }, uFU: { value: new THREE.Vector3() }, uFF: { value: new THREE.Vector3() },
-    uFT: { value: new THREE.Vector2() }, uStillRange: { value: new THREE.Vector2(-14, 3) }, uStillK: { value: 1 }, uLeanW: { value: 0 } };
+    uFT: { value: new THREE.Vector2() }, uStillRange: { value: new THREE.Vector2(-14, 3) }, uStillK: { value: 1 }, uLeanW: { value: 0 },
+    uClipLo: { value: new THREE.Vector3(-1, -1, -1) }, uClipHi: { value: new THREE.Vector3(2, 2, 2) },
+    uTopMap: { value: null }, uTopZ: { value: null }, uTopX: { value: new THREE.Vector2(0, 1) }, uCutOn: { value: 0 } };
   const U = Object.assign({}, WU, swU);
   const mk = (vs, fs) => new THREE.ShaderMaterial({ uniforms: U, vertexShader: vs, fragmentShader: fs, side: THREE.DoubleSide, alphaToCoverage: fs === SURF_FS });
   const matS = mk(STATIC_VS, SURF_FS), depS = mk(STATIC_VS, DEPTH_FS);
@@ -337,7 +366,43 @@ export function makeTankMeshes(T, WU) {
     const m = new THREE.Mesh(gr.geo, matT); m.frustumCulled = false; m.userData = { mat: matT, dep: depT };
     group.add(m);
   }
+  // black, the panes' cut kept: what hides the tufts in the pictures that decide which tufts are drawn
+  group.userData.occluder = new THREE.ShaderMaterial({ uniforms: U, vertexShader: STATIC_VS, side: THREE.DoubleSide,
+    fragmentShader: `uniform vec3 uClipLo, uClipHi; varying vec3 vR;
+      void main() { if (any(lessThan(vR, uClipLo)) || any(greaterThan(vR, uClipHi))) discard; gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); }` });
   group.userData.setDepth = (on) => group.children.forEach((m) => { m.material = on ? m.userData.dep : m.userData.mat; });
   group.userData.U = U;
+  return group;
+}
+
+// The scape where it meets the side and back panes: its own outer faces as they were built (the film's set had them
+// facing its wider glass), pressed onto the pane. uMap holds their light, rendered once from outside (uMapVP), and a
+// granular soil and moss texture breaks it up at the scale of grains.
+export function makeDressing(planes) {
+  const mats = [];
+  const group = new THREE.Group();
+  for (const pl of planes) {
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { uMap: { value: pl.map }, uMapVP: { value: pl.vp } },
+      side: THREE.DoubleSide,
+      vertexShader: `varying vec3 vW; void main() { vW = (modelMatrix * vec4(position, 1.0)).xyz; gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0); }`,
+      fragmentShader: `uniform sampler2D uMap; uniform mat4 uMapVP; varying vec3 vW;
+        ${WATER_GLSL}
+        ${GRAIN_GLSL}
+        void main() {
+          vec4 q = uMapVP * vec4(vW, 1.0); vec2 uv = q.xy / q.w * 0.5 + 0.5;
+          vec3 c = vec3(0.0); float wt = 0.0;
+          // a little softened: the faces' light seen through soil and moss pressed flat
+          for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 o = vec2(float(i), float(j)) / vec2(textureSize(uMap, 0)); c += texture2D(uMap, uv + o).rgb; wt += 1.0; }
+          c /= wt;
+          vec2 t = vec2(vW.y + vW.x, vW.z);
+          float g = grains(t, 1500.0), m = vnz(vec3(t * 260.0, 0.5)), b = vnz(vec3(t * 55.0, 2.5));
+          c *= (0.35 + 0.9 * g) * (0.55 + 0.9 * m) * (0.6 + 0.8 * b);
+          gl_FragColor = vec4(c, 1.0);
+        }`,
+    });
+    const m = new THREE.Mesh(pl.geo, mat); m.frustumCulled = false;
+    group.add(m); mats.push(mat);
+  }
   return group;
 }

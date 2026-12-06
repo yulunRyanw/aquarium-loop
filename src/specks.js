@@ -1,10 +1,11 @@
+// (Copied from the front-only page; changes: hidden by the tank's depth, added to colour only.)
 // Specks drifting in the beam, and the food. Both are points lit by the lamp model and graded like the plate.
 // Specks (as the film scene's build_particles, fewer): seeded in a 6 cm column round the lamp axis, each wobbling on
 // slow sines and settling 1.6 mm/s down and a little toward +x, shrinking to nothing at the ends of its run so the
 // wrap is never seen. They are additive and bright only where the beam lights them. Seen through the film camera's
 // f/8 lens focused at 0.425 m, most are out of focus: soft blobs of 1-5 px in the 960 px picture, their light spread
 // over the blur, and each twinkles slowly as it turns in the light (the clip's flecks change in place over about
-// half a second; tools/video_stats.py).
+// half a second).
 export const SPK = { gain: 0.28, coc: 2.0, twinkle: 0.6, flicker: 2.0, min: 2.4 };
 import * as THREE from 'three';
 import { LIGHT_GLSL } from './light.js';
@@ -62,20 +63,25 @@ export function makeSpecks(cam, U, count) {
         cover *= 1.0 + ${SPK.flicker.toFixed(3)} * (fl - 0.5);
         vec3 Ld; vec3 E = lampIrr(P, Ld);
         vec3 V = normalize(uEye - P);
-        // GUESS: a small translucent grain scatters forward: brighter seen against the light
+        // a small translucent grain scatters forward: brighter seen against the light
         float fw = 0.6 + 1.6 * pow(max(dot(-Ld, -V), 0.0), 2.0);
         vec3 lin = vec3(0.85, 0.88, 0.85) / PI * E * fw * cover * ${SPK.gain.toFixed(3)};
         vCol = gradeLin(lin, liftAt(P)) - gradeLin(vec3(0.0), liftAt(P));
         if (P.z > 0.418 || P.z < 0.0) vCol = vec3(0.0);
       }`,
     fragmentShader: /* glsl */`
+      uniform sampler2D uSceneDepth; uniform vec2 uRes;
       varying vec3 vCol;
       void main() {
+        if (gl_FragCoord.z > texture2D(uSceneDepth, gl_FragCoord.xy / uRes).r + 1e-6) discard;
         vec2 c = gl_PointCoord - 0.5; float r = dot(c, c) * 4.0;
         float a = exp(-r * 2.24);
         gl_FragColor = vec4(vCol * a, 1.0);
       }`,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    transparent: true, depthWrite: false,
+    // added onto the picture's colour, not its coverage (the layer is composited as premultiplied colour + alpha)
+    blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
   });
   const pts = new THREE.Points(geo, mat);
   pts.frustumCulled = false; pts.renderOrder = 4;

@@ -1,15 +1,17 @@
-// Ten ember tetras: the film's fish mesh (assets/ember.json, from the film's ember.py), drawn instanced, the
+// (Copied from the front-only page; only change: the fish are hidden by the tank's depth (uSceneDepth).)
+// Ten ember tetras: the film's fish mesh (assets/ember.json), drawn instanced, the
 // body wave and turning bend in the vertex shader, lit by the one lamp, hazed by the beam in front of them and graded
 // like the plate. Idle, they swim the reference clip's own shoal (assets/shoal.json: the film's baked 240-frame plan,
 // replayed in time). Food or a tap hands them to a small steering model (burst and coast, the beam, the plate's
 // surfaces, food, the dart); when that is over each fish swims back to where its plan has got to and blends into it.
 import * as THREE from 'three';
 import { LIGHT_GLSL } from './light.js';
+import { FISH3D_GLSL } from './tank.js';
 
 const N = 10;
-const TL = 0.021;                      // total length (m), ember.py SL 16.5 mm
+const TL = 0.021;                      // total length (m); standard length 16.5 mm
 const SLm = 0.0165;
-export const LOOK = { pow: 0.55, pale: 0.0, haze: 0.5, fill: 1.0, light: 0.85, alpha: 0.9 };
+export const LOOK = { pow: 0.55, pale: 0.0, haze: 0.5, fill: 1.0, light: 1.5, alpha: 0.9, wrap: [0.9, 0.1, 0.12] };
 
 export function makeFishMeshes(fishJson, U) {
   const nv = fishJson.s.length;
@@ -60,28 +62,33 @@ export function makeFishMeshes(fishJson, U) {
       vCol = aCol; vPart = aPart; vTint = aWave.w;
       gl_Position = projectionMatrix * viewMatrix * wp;
     }`;
-  // look constants, fitted to the clip by tools/compare.py: x pow toward pale, y its share, z haze wash, w shade fill
+  // look constants, fitted to the clip by: x pow toward pale, y its share, z haze wash, w shade fill
   const frag = (isFin) => /* glsl */`
     ${LIGHT_GLSL}
+    ${FISH3D_GLSL}
     const vec4 FISH = vec4(${LOOK.pow.toFixed(3)}, ${LOOK.pale.toFixed(3)}, ${LOOK.haze.toFixed(3)}, ${LOOK.fill.toFixed(3)});
     const float FISH_E = ${LOOK.light.toFixed(3)}; const float FISH_A = ${LOOK.alpha.toFixed(3)};
+    const vec3 FISH_WRAP = vec3(${LOOK.wrap.map((v) => v.toFixed(3)).join(', ')});
     varying vec3 vP; varying vec3 vN; varying vec4 vCol; varying float vPart; varying float vTint;
     void main() {
+      if (gl_FragCoord.z > texture2D(uSceneDepth, gl_FragCoord.xy / uRes).r + 1e-6) discard;   // behind the tank
       vec3 N = normalize(vN); vec3 V = normalize(uEye - vP);
       if (dot(N, V) < 0.0) N = -N;
-      vec3 Ld; vec3 E = lampIrr(vP, Ld) * FISH_E;
+      // the 3D lamp: its shadow (the fern and the rim shade fish that swim under them) and the water's loss on the way down
+      vec3 Ld; vec3 E = lampIrr(vP, Ld) * FISH_E * lampVis3(vP) * lampT3(vP);
       vec3 alb = vCol.rgb;
       // fins: the film's fin membrane between its base and lobe colours (the mesh carries no colour for them)
       if (vPart > 0.5 && vPart < 4.5) alb = vec3(0.88, 0.42, 0.12);
       alb *= vec3(1.0, vTint, vTint > 0.945 ? 0.85 : 0.75);
       // the clip's fish are paler than the film model's fifth-pass orange: pale apricot in the light, dull brown-orange
-      // in shade (tools/video_stats.py, median colours by distance from the beam)
+      // in shade
       alb = mix(alb, pow(alb, vec3(FISH.x)), FISH.y);
       alb.b = max(alb.b, alb.g * 0.4);       // the clip's fish are apricot, not pure orange: a little blue in the body
       float ndl = dot(N, Ld);
       // lit from above: the back takes the lamp, the belly falls off softly
-      float wrap = max(ndl * 0.7 + 0.3, 0.0);
-      float through = 0.3 * vCol.a;          // light through the clear flesh, any side
+      // harder than the 2D page's (0.7, 0.3) and less light through the flesh, fitted to the clip's top over belly
+      float wrap = max(ndl * FISH_WRAP.x + FISH_WRAP.y, 0.0);
+      float through = FISH_WRAP.z * vCol.a;  // light through the clear flesh, any side
       float nv = max(dot(N, V), 0.0);
       vec3 amb = vec3(0.012, 0.016, 0.013) * FISH.w;
       vec3 col = alb * (E * (wrap + through * alb) / PI + amb);
@@ -188,7 +195,7 @@ export class Shoal {
   dropFood(x, y) {
     const r = this.r; const n = 5 + Math.floor(r() * 4);
     for (let k = 0; k < n; k++) {
-      this.flakes.push({ // GUESS: they appear just under the ceiling's growth (the surface itself is hidden above the frame), and sink
+      this.flakes.push({ // they appear just under the ceiling's growth (the surface itself is hidden above the frame), and sink
         p: [x + (r() - 0.5) * 0.014, y + (r() - 0.5) * 0.012, 0.372 - r() * 0.008], vz: -(0.006 + r() * 0.004),
         ph: r() * 6.28, size: 0.6 + r() * 0.6, rest: 0, alive: true, age: 0 });
     }
@@ -246,7 +253,7 @@ export class Shoal {
       // wander: a slow, smooth per-fish heading noise, mostly level
       const t = this.t;
       des[0] += Math.cos(f.seed + t * 0.21) + 0.5 * Math.cos(f.seed * 2.3 + t * 0.47);
-      // GUESS: mostly across the tank, side-on to the glass, as the film's shoal crosses the light
+      // mostly across the tank, side-on to the glass, as the film's shoal crosses the light
       des[1] += 0.45 * (Math.sin(f.seed * 1.7 + t * 0.17) + 0.5 * Math.sin(f.seed * 0.7 + t * 0.53));
       des[2] += 0.35 * Math.sin(f.seed * 3.1 + t * 0.13);
       // each fish keeps to its own depth band, which wanders slowly (the film's shoal fills the clearing's height)

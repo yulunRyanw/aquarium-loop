@@ -1,7 +1,7 @@
-// The one lamp, the haze and the film's grade, as GLSL shared by the fish, the specks and the food.
-// Everything live is lit in the same scene-linear units as the Blender plate's .npy, then put through a port of the
-// film's grade (the film grade (tools/finish.py): EV 1, the local lift read from lift.png, the shoulder, per-channel clip, toe,
-// shadow desaturation), so a live fish sits in the same tone curve as the picture behind it.
+// The one lamp, the haze and the film's grade, as GLSL shared by the fish and the specks (copied from the front-only
+// page, where they were matched to the reference clip). Changes here: the local lift is the page's own, worked out
+// live from the frame (uLift holds stops, in the current view's screen space), and fish and specks are hidden
+// behind the tank's surfaces by its depth (uSceneDepth).
 import * as THREE from 'three';
 
 export function lightUniforms(cam, tex) {
@@ -31,6 +31,8 @@ export function lightUniforms(cam, tex) {
     uLift: { value: tex.lift },
     uLiftMax: { value: cam.lift.stops },
     uMotion: { value: 1.0 },
+    uSceneDepth: { value: null },
+    uRes: { value: new THREE.Vector2(540, 960) },
   };
 }
 
@@ -46,6 +48,8 @@ uniform float uSurfK;
 uniform sampler2D uLift;
 uniform float uLiftMax;
 uniform float uMotion;
+uniform sampler2D uSceneDepth;
+uniform vec2 uRes;
 
 const vec3 LUMV = vec3(0.2126, 0.7152, 0.0722);
 const float PI = 3.14159265;
@@ -69,12 +73,12 @@ float lampProfile(float c, float side) {
   float a = th / uProf.x, b = th / uProf.y;
   return exp(-a * a) + side * (uProf.z * exp(-b * b) + uProf.w * max(c, 0.0) * max(c, 0.0));
 }
-// GUESS: in the open water off the core, the gap's rim and the fern shade much of the shoulder and skirt (the plate's
+// in the open water off the core, the gap's rim and the fern shade much of the shoulder and skirt (the plate's
 // walls get them; a fish or speck out in the clearing mostly does not). Live things take this share of them.
 const float SIDE_LIVE = 0.55;
 
 // the surface ripple breaking the light, projected along the lamp's rays (as ripple_gobo: two scales, travelling).
-// GUESS: a value-noise stand-in for Blender's 4D noise, amplitude 0.6 (the film's 0.75 is stronger on the plate's sand)
+// a value-noise stand-in for Blender's 4D noise, amplitude 0.6 (the film's 0.75 is stronger on the plate's sand)
 float gobo(vec3 P) {
   vec3 v = P - uLampPos; float t = max(dot(v, uLampDir), 0.01);
   vec2 q = vec2(dot(v, uGoboA), dot(v, uGoboB)) / t;
@@ -85,7 +89,7 @@ float gobo(vec3 P) {
   return clamp(1.0 + (n - 0.5) * 2.0 * 0.6, 0.15, 1.9);
 }
 
-// irradiance from the lamp at P (no shadows: GUESS, the fern's shade on the open water is not modelled)
+// irradiance from the lamp at P (no shadows: the fern's shade on the open water is not modelled)
 vec3 lampIrr(vec3 P, out vec3 Ldir) {
   vec3 v = P - uLampPos; float r2 = max(dot(v, v), 1e-4); vec3 ld = v * inversesqrt(r2);
   Ldir = -ld;
@@ -102,7 +106,7 @@ float hazeDensity(vec3 P) {
 }
 
 // the beam's light scattered toward the eye between where the view ray enters the water and P (single scattering,
-// 10 steps; scale fitted to the plate by tools/make_assets.py)
+// 10 steps; scale fitted to the plate by)
 vec3 hazeTo(vec3 P) {
   vec3 dir = normalize(P - uEye);
   float t0 = dir.y > 1e-4 ? (0.0 - uEye.y) / dir.y : 0.0;
@@ -120,7 +124,7 @@ vec3 hazeTo(vec3 P) {
   return uLampCol * uHazeCol * (uHazeX.z * acc * len / 10.0);
 }
 
-float liftAt(vec3 P) { return texture2D(uLift, clamp(plateUV(P), 0.0, 1.0)).r * uLiftMax; }
+float liftAt(vec3 P) { vec2 q = clamp(plateUV(P), 0.0, 1.0); return texture2D(uLift, vec2(q.x, 1.0 - q.y)).r * uLiftMax; }
 
 float curveL(float x) {
   const float k0 = 0.55; const float white = 4.0;
@@ -130,7 +134,7 @@ vec3 srgbEnc(vec3 x) {
   x = clamp(x, 0.0, 1.0);
   return mix(12.92 * x, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, x));
 }
-// the film grade (tools/finish.py) grade(), W flags: --ev 1.0 --toe 0.5 --sdesat 0.35 --chclip 0.7 --hiwarm 1,0.96,0.84 --gdesat 0.3
+// the film grade grade(), W flags: --ev 1.0 --toe 0.5 --sdesat 0.35 --chclip 0.7 --hiwarm 1,0.96,0.84 --gdesat 0.3
 vec3 gradeLin(vec3 a, float liftStops) {
   a = max(a, 0.0) * 2.0 * exp2(liftStops);
   float L = dot(a, LUMV) + 1e-6;

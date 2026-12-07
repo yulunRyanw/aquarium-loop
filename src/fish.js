@@ -12,21 +12,27 @@ import { FISH3D_GLSL } from './tank.js';
 const N = 10;
 const TL = 0.021;                      // total length (m); standard length 16.5 mm
 const SLm = 0.0165;
-export const LOOK = { pow: 0.38, pale: 0.6, haze: 0.2, fill: 2.0, light: 4.4, alpha: 0.9, wrap: [-0.35, 0.60, 0.06], blue: 0.5, satMin: 0.40, orange: [1.0, 0.70, 0.42],
+export const LOOK = { pow: 0.38, pale: 0.6, haze: 0.2, fill: 5.5, light: 6.0, alpha: 0.9, wrap: [-0.35, 0.60, 0.06], blue: 0.5, satMin: 0.40, orange: [1.0, 0.70, 0.42],
   // the body's own pattern and shading: x dense pigment on the back and tail stalk, y the abdomen's see-through share,
   // z its paleness, w the back's allowed paleness (how far under satMin the lit back may go)
   body: [0.25, 0.60, 0.10, 0.10],
   // x the lamp's light through thin flesh and fins from behind, y the gill cover's sheen, z the iris ring's sheen,
   // w the colour depth that varies from fish to fish
   detail: [0.5, 0.15, 0.004, 0.12],
-  cream: [1.0, 0.88, 0.60],         // the lit back's own pale (the clip's 254, 227, 159), under the floor
-  deep: [1.0, 0.62, 0.30],          // and the shaded fish's deep orange (the clip's 135, 84, 40 out of the beam)
-  // the floor's x brightness under which it turns deep, y the brightest flank's share of the cream, z how far it rises in shade
-  floor: [1.0, 0.6, 0.30] };
+  cream: [1.0, 0.92, 0.68],         // the lit band's own pale (the clip's 254, 238, 185 at its brightest), under the floor
+  deep: [1.0, 0.56, 0.22],          // and the shaded fish's deep orange (the clip's 135, 84, 40 out of the beam)
+  // the floor's x brightness under which it turns deep, y (no longer used: the band below sets the cream), z how far it
+  // rises in shade
+  floor: [1.0, 0.6, 0.40],
+  // the side's bands: x the flank's extra saturation floor, y the flank's brightness, z the narrow highlight's centre
+  // height on the body, w the darkening at the outline (a crisp edge, not a soft fade)
+  band: [0.22, 1.08, 0.66, 0.45],
+  flank: [1.0, 0.60, 0.30, 1.0] };  // the flank's deep orange in the light; w how far the lit band rises toward full brightness
 
 export function makeFishMeshes(fishJson, U) {
   U.FISH = { value: new THREE.Vector4(LOOK.pow, LOOK.pale, LOOK.haze, LOOK.fill) }; U.FISH_E = { value: LOOK.light }; U.FISH_WRAP = { value: new THREE.Vector3(...LOOK.wrap) }; U.FISH_T = { value: new THREE.Vector4(...LOOK.orange, LOOK.satMin) };
   U.FISH_B = { value: new THREE.Vector4(...LOOK.body) }; U.FISH_D = { value: new THREE.Vector4(...LOOK.detail) }; U.FISH_C = { value: new THREE.Vector3(...LOOK.cream) }; U.FISH_X = { value: new THREE.Vector4(LOOK.blue, ...LOOK.floor) }; U.FISH_K = { value: new THREE.Vector3(...LOOK.deep) };
+  U.FISH_G = { value: new THREE.Vector4(...LOOK.band) }; U.FISH_F = { value: new THREE.Vector4(...LOOK.flank) };
   const parts = fishJson.part;
   const body = [], fins = [];
   const I = fishJson.index;
@@ -84,7 +90,7 @@ export function makeFishMeshes(fishJson, U) {
     ${FISH3D_GLSL}
     uniform vec4 FISH; uniform float FISH_E;
     const float FISH_A = ${LOOK.alpha.toFixed(3)};
-    uniform vec3 FISH_WRAP; uniform vec4 FISH_T; uniform vec4 FISH_B; uniform vec4 FISH_D; uniform vec3 FISH_C; uniform vec4 FISH_X; uniform vec3 FISH_K;
+    uniform vec3 FISH_WRAP; uniform vec4 FISH_T; uniform vec4 FISH_B; uniform vec4 FISH_D; uniform vec3 FISH_C; uniform vec4 FISH_X; uniform vec3 FISH_K; uniform vec4 FISH_G; uniform vec4 FISH_F;
     varying vec3 vP; varying vec3 vN; varying vec4 vCol; varying float vPart; varying float vTint;
     varying vec2 vQ; varying float vS; varying float vVar;
     void main() {
@@ -149,13 +155,22 @@ export function makeFishMeshes(fishJson, U) {
       // never paler than the clip's fish: what falls under the floor goes to orange at the same peak (fitted so that,
       // after the water and the grain, the fish in the beam read as the clip's 204, 168, 118)
       float mx = max(max(disp.r, disp.g), disp.b), sat = (mx - min(min(disp.r, disp.g), disp.b)) / max(mx, 1e-4);
-      // the lit back and the brightest of the flank go to the clip's cream-yellow, not to white
-      float backL = isFin(0.0) * max(smoothstep(0.70, 0.95, h), FISH_X.z * smoothstep(0.85, 1.0, mx)) * 0.8;
+      // only a narrow band along the lit back and a thin belly line go to the clip's cream-yellow (never to white);
+      // the flank between them is a deeper, more saturated orange, a little darker than the band
+      float band = isFin(0.0) * smoothstep(FISH_G.z - 0.09, FISH_G.z - 0.02, h) * (1.0 - smoothstep(FISH_G.z + 0.06, FISH_G.z + 0.13, h));
+      float bline = isFin(0.0) * (1.0 - smoothstep(0.06, 0.16, h)) * 0.6;
+      float backL = max(band, bline) * 0.8;
       // out of the lamp's light the floor is higher and deeper: a dim fish is a deep orange, not a grey-brown
       float eL = dot(E, vec3(0.2126, 0.7152, 0.0722)) / FISH_E;
       float darkL = 1.0 - smoothstep(0.3, 2.0, eL) * smoothstep(FISH_X.y - 0.3, FISH_X.y, mx);
-      float smin = FISH_T.a - FISH_B.w * backL + FISH_X.w * darkL;
-      if (!eye) disp = mix(disp, mx * mix(mix(FISH_T.rgb, FISH_C, backL), FISH_K, darkL), smoothstep(smin + 0.12, smin, sat));
+      float flank = isFin(0.0) * (1.0 - backL / 0.8) * (1.0 - darkL);
+      float smin = FISH_T.a - FISH_B.w * backL + FISH_X.w * darkL + FISH_G.x * flank;
+      vec3 tgt = mix(mix(mix(FISH_T.rgb, FISH_F.rgb, flank), FISH_C, backL), FISH_K, darkL);
+      if (!eye) disp = mix(disp, mx * mix(1.0, FISH_G.y, flank) * tgt, smoothstep(smin + 0.12, smin, sat));
+      // the band takes the lamp: where it is lit it rises toward full brightness (still cream, never white)
+      if (!eye) disp = mix(disp, FISH_C, FISH_F.w * band * smoothstep(0.45, 0.85, mx) * (1.0 - darkL));
+      // the outline darkens a little as the side turns away (crisper against the water than a soft fade)
+      if (!eye) disp *= mix(1.0 - FISH_G.w, 1.0, smoothstep(0.08, 0.45, nv));
       // see-through, soft at the outline: the silhouette fades over the last part of the curve
       float edge = smoothstep(0.0, 0.22, nv);
       ${isFin

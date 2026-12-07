@@ -1,5 +1,6 @@
-// (Copied from the front-only page; only change: the fish are hidden by the tank's depth (uSceneDepth).)
-// Ten ember tetras: the film's fish mesh (assets/ember.json), drawn instanced, the
+// (Copied from the front-only page; the fish are hidden by the tank's depth (uSceneDepth).)
+// Ten ember tetras: the film's fish mesh (assets/ember.json) with a rounded body section (about 0.44 as wide as deep
+// at its widest, a thin tail stalk, domed eyes; the fins thin sheets), drawn instanced, the
 // body wave and turning bend in the vertex shader, lit by the one lamp, hazed by the beam in front of them and graded
 // like the plate. Idle, they swim the reference clip's own shoal (assets/shoal.json: the film's baked 240-frame plan,
 // replayed in time). Food or a tap hands them to a small steering model (burst and coast, the beam, the plate's
@@ -11,11 +12,21 @@ import { FISH3D_GLSL } from './tank.js';
 const N = 10;
 const TL = 0.021;                      // total length (m); standard length 16.5 mm
 const SLm = 0.0165;
-export const LOOK = { pow: 0.38, pale: 0.9, haze: 0.6, fill: 2.0, light: 2.8, alpha: 0.9, wrap: [0.8, 0.35, 0.06], blue: 0.5, satMin: 0.40, orange: [1.0, 0.70, 0.42] };
+export const LOOK = { pow: 0.38, pale: 0.6, haze: 0.2, fill: 2.0, light: 4.4, alpha: 0.9, wrap: [-0.35, 0.60, 0.06], blue: 0.5, satMin: 0.40, orange: [1.0, 0.70, 0.42],
+  // the body's own pattern and shading: x dense pigment on the back and tail stalk, y the abdomen's see-through share,
+  // z its paleness, w the back's allowed paleness (how far under satMin the lit back may go)
+  body: [0.25, 0.60, 0.10, 0.10],
+  // x the lamp's light through thin flesh and fins from behind, y the gill cover's sheen, z the iris ring's sheen,
+  // w the colour depth that varies from fish to fish
+  detail: [0.5, 0.15, 0.004, 0.12],
+  cream: [1.0, 0.88, 0.60],         // the lit back's own pale (the clip's 254, 227, 159), under the floor
+  deep: [1.0, 0.62, 0.30],          // and the shaded fish's deep orange (the clip's 135, 84, 40 out of the beam)
+  // the floor's x brightness under which it turns deep, y the brightest flank's share of the cream, z how far it rises in shade
+  floor: [1.0, 0.6, 0.30] };
 
 export function makeFishMeshes(fishJson, U) {
   U.FISH = { value: new THREE.Vector4(LOOK.pow, LOOK.pale, LOOK.haze, LOOK.fill) }; U.FISH_E = { value: LOOK.light }; U.FISH_WRAP = { value: new THREE.Vector3(...LOOK.wrap) }; U.FISH_T = { value: new THREE.Vector4(...LOOK.orange, LOOK.satMin) };
-  const nv = fishJson.s.length;
+  U.FISH_B = { value: new THREE.Vector4(...LOOK.body) }; U.FISH_D = { value: new THREE.Vector4(...LOOK.detail) }; U.FISH_C = { value: new THREE.Vector3(...LOOK.cream) }; U.FISH_X = { value: new THREE.Vector4(LOOK.blue, ...LOOK.floor) }; U.FISH_K = { value: new THREE.Vector3(...LOOK.deep) };
   const parts = fishJson.part;
   const body = [], fins = [];
   const I = fishJson.index;
@@ -28,6 +39,8 @@ export function makeFishMeshes(fishJson, U) {
   base.setAttribute('aCol', new THREE.Float32BufferAttribute(fishJson.col, 4));
   base.setAttribute('aS', new THREE.Float32BufferAttribute(fishJson.s, 1));
   base.setAttribute('aPart', new THREE.Float32BufferAttribute(parts, 1));
+  // body: (height on the body ring, 0 belly .. 1 back; 0); fins: (base .. edge, fin code + 0.9 leading edge); eyes: the disc
+  base.setAttribute('aQ', new THREE.Float32BufferAttribute(fishJson.q, 2));
   base.setIndex(I);
   base.computeVertexNormals();
   const inst = {
@@ -36,14 +49,15 @@ export function makeFishMeshes(fishJson, U) {
   inst.aWave.setUsage(THREE.DynamicDrawUsage);
   function geoWith(tris) {
     const g = new THREE.BufferGeometry();
-    for (const k of ['position', 'normal', 'aCol', 'aS', 'aPart']) g.setAttribute(k, base.getAttribute(k));
+    for (const k of ['position', 'normal', 'aCol', 'aS', 'aPart', 'aQ']) g.setAttribute(k, base.getAttribute(k));
     g.setIndex(tris);
     g.setAttribute('aWave', inst.aWave);
     return g;
   }
   const vert = /* glsl */`
-    attribute vec4 aCol; attribute float aS; attribute float aPart; attribute vec4 aWave;
+    attribute vec4 aCol; attribute float aS; attribute float aPart; attribute vec4 aWave; attribute vec2 aQ;
     varying vec3 vP; varying vec3 vN; varying vec4 vCol; varying float vPart; varying float vTint;
+    varying vec2 vQ; varying float vS; varying float vVar;
     const float SL = ${SLm};
     float envA(float x) { return 0.02 - 0.08 * x + 0.16 * x * x; }
     float waveAt(float x, float ph) { return envA(x) * sin(6.2832 * x - ph); }
@@ -60,7 +74,8 @@ export function makeFishMeshes(fishJson, U) {
       vec4 wp = modelMatrix * instanceMatrix * vec4(p, 1.0);
       vP = wp.xyz;
       vN = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal);
-      vCol = aCol; vPart = aPart; vTint = aWave.w;
+      vCol = aCol; vPart = aPart; vTint = aWave.w; vQ = aQ; vS = s;
+      vVar = fract(sin(float(gl_InstanceID) * 12.9898 + 4.1) * 43758.5453) * 2.0 - 1.0;   // each fish's own colour depth
       gl_Position = projectionMatrix * viewMatrix * wp;
     }`;
   // look constants, fitted to the clip by: x pow toward pale, y its share, z haze wash, w shade fill
@@ -69,42 +84,85 @@ export function makeFishMeshes(fishJson, U) {
     ${FISH3D_GLSL}
     uniform vec4 FISH; uniform float FISH_E;
     const float FISH_A = ${LOOK.alpha.toFixed(3)};
-    uniform vec3 FISH_WRAP; uniform vec4 FISH_T;
+    uniform vec3 FISH_WRAP; uniform vec4 FISH_T; uniform vec4 FISH_B; uniform vec4 FISH_D; uniform vec3 FISH_C; uniform vec4 FISH_X; uniform vec3 FISH_K;
     varying vec3 vP; varying vec3 vN; varying vec4 vCol; varying float vPart; varying float vTint;
+    varying vec2 vQ; varying float vS; varying float vVar;
     void main() {
       if (gl_FragCoord.z > texture2D(uSceneDepth, gl_FragCoord.xy / uRes).r + 1e-6) discard;   // behind the tank
       vec3 N = normalize(vN); vec3 V = normalize(uEye - vP);
       if (dot(N, V) < 0.0) N = -N;
       // the 3D lamp: its shadow (the fern and the rim shade fish that swim under them) and the water's loss on the way down
       vec3 Ld; vec3 E = lampIrr(vP, Ld) * FISH_E * lampVis3(vP) * lampT3(vP);
+      float ndl = dot(N, Ld);
+      float nv = max(dot(N, V), 0.0);
+      bool eye = vPart > 4.5;
+      float h = vQ.x, s = vS;
+      // the body's pattern: denser orange-red along the back and on the tail stalk; the abdomen thin and see-through
+      float dense = isFin(0.0) * max(smoothstep(0.60, 0.92, h), smoothstep(0.72, 0.94, s));
+      float belly = isFin(0.0) * (1.0 - smoothstep(0.12, 0.50, h)) * smoothstep(0.12, 0.22, s) * (1.0 - smoothstep(0.52, 0.70, s));
+      float code = floor(vQ.y + 0.01), lead = clamp(fract(vQ.y + 0.01) / 0.9, 0.0, 1.0);
       vec3 alb = vCol.rgb;
-      // fins: the film's fin membrane between its base and lobe colours (the mesh carries no colour for them)
-      if (vPart > 0.5 && vPart < 4.5) alb = vec3(0.88, 0.42, 0.12);
+      if (${isFin ? 'true' : 'false'}) {
+        // fins: clear sheets, the film's fin orange at their bases fading to clear; the dorsal's leading edge darker
+        alb = mix(vec3(0.88, 0.42, 0.12), vec3(0.90, 0.62, 0.40), smoothstep(0.2, 0.9, h));
+        if (code > 3.5 && code < 4.5) alb = mix(vec3(0.86, 0.32, 0.08), vec3(0.90, 0.55, 0.32), smoothstep(0.35, 1.0, h));
+        alb = mix(alb, vec3(0.30, 0.07, 0.03), lead * step(code, 1.5));
+      } else if (!eye) {
+        alb = mix(alb, vec3(0.80, 0.19, 0.03), FISH_B.x * dense);
+        alb = mix(alb, vec3(0.94, 0.74, 0.52), FISH_B.z * belly);
+      }
       alb *= vec3(1.0, vTint, vTint > 0.945 ? 0.85 : 0.75);
       // the clip's fish are paler than the film model's fifth-pass orange: pale apricot in the light, dull brown-orange
-      // in shade
-      alb = mix(alb, pow(alb, vec3(FISH.x)), FISH.y);
-      alb.b = max(alb.b, alb.g * ${LOOK.blue.toFixed(2)});       // the clip's fish are apricot, not pure orange: a little blue in the body
-      float ndl = dot(N, Ld);
-      // lit from above: the back takes the lamp, the belly falls off softly
-      // a hard wrap and little light through the flesh, fitted to the clip's top over belly
-      float wrap = max(ndl * FISH_WRAP.x + FISH_WRAP.y, 0.0);
+      // in shade; denser where the pigment is (and a little from fish to fish)
+      float share = FISH.y * (1.0 - 0.35 * dense) * (1.0 - FISH_D.w * vVar);
+      alb = mix(alb, pow(alb, vec3(FISH.x)), clamp(share, 0.0, 1.0));
+      alb.b = max(alb.b, alb.g * FISH_X.x);       // the clip's fish are apricot, not pure orange: a little blue in the body
+      // lit from above: a soft step over the turn of the rounded back; the upper body takes the lamp, the flank turns
+      // away from it and the belly is in the body's own shade
+      float wrap = 1.15 * smoothstep(FISH_WRAP.x, FISH_WRAP.y, ndl);
       float through = FISH_WRAP.z * vCol.a;  // light through the clear flesh, any side
-      float nv = max(dot(N, V), 0.0);
+      // the lamp behind a thin part (tail stalk, fins): its light comes through toward the eye
+      float thin = ${isFin ? '1.0' : 'smoothstep(0.80, 1.0, s) * 0.5 + belly * 0.3'};
+      through += FISH_D.x * thin * max(-ndl, 0.0);
       vec3 amb = vec3(0.012, 0.016, 0.013) * FISH.w;
       vec3 col = alb * (E * (wrap + through * alb) / PI + amb);
-      if (vPart > 4.5) col = vec3(0.03, 0.022, 0.016) * (E / PI + amb);
+      vec3 Hh = normalize(Ld + V);
+      if (!${isFin ? 'true' : 'false'} && !eye) {
+        // the gill cover's small, soft sheen
+        float oper = smoothstep(0.15, 0.19, s) * (1.0 - smoothstep(0.24, 0.29, s)) * smoothstep(0.25, 0.40, h) * (1.0 - smoothstep(0.62, 0.78, h));
+        col += E / PI * FISH_D.y * oper * pow(max(dot(N, Hh), 0.0), 3.0) * vec3(1.0, 0.92, 0.78);
+      }
+      if (eye) {
+        // the eye: a dark pupil, a lighter ring, the upper iris orange-red (the lamp is strong: these albedos are low so that
+        // the eye stays darker than the body after the grade)
+        float r = length(vQ);
+        vec3 ea = mix(vec3(0.030, 0.026, 0.018), vec3(0.060, 0.018, 0.005), smoothstep(-0.05, 0.30, vQ.y));
+        ea = mix(vec3(0.002, 0.0017, 0.0017), ea, smoothstep(0.42, 0.52, r));
+        ea = mix(ea, vec3(0.010, 0.006, 0.004), smoothstep(0.82, 0.98, r));
+        float ring = smoothstep(0.42, 0.52, r) * (1.0 - smoothstep(0.72, 0.86, r)) * (1.0 - 0.7 * smoothstep(-0.05, 0.30, vQ.y));
+        // (no sharp highlight: the eye is a pixel or two, and a glint there would flicker as the fish swims)
+        col = ea * (E * (0.20 + 0.35 * max(ndl, 0.0)) / PI + amb) + E / PI * FISH_D.z * ring * vec3(0.9, 0.78, 0.55);
+      }
       // the beam's haze between the eye and the fish washes it toward the beam's cool white
       col += hazeTo(vP) * FISH.z;
       vec3 disp = gradeLin(col, liftAt(vP));
-      // never paler than the clip's fish: what falls under the floor goes to an even orange at the same peak (fitted so
-      // that, after the water and the grain, the body reads as the clip's 218, 167, 118)
+      // never paler than the clip's fish: what falls under the floor goes to orange at the same peak (fitted so that,
+      // after the water and the grain, the fish in the beam read as the clip's 204, 168, 118)
       float mx = max(max(disp.r, disp.g), disp.b), sat = (mx - min(min(disp.r, disp.g), disp.b)) / max(mx, 1e-4);
-      disp = mix(disp, mx * FISH_T.rgb, smoothstep(FISH_T.a + 0.12, FISH_T.a, sat) * step(vPart, 4.5));
+      // the lit back and the brightest of the flank go to the clip's cream-yellow, not to white
+      float backL = isFin(0.0) * max(smoothstep(0.70, 0.95, h), FISH_X.z * smoothstep(0.85, 1.0, mx)) * 0.8;
+      // out of the lamp's light the floor is higher and deeper: a dim fish is a deep orange, not a grey-brown
+      float eL = dot(E, vec3(0.2126, 0.7152, 0.0722)) / FISH_E;
+      float darkL = 1.0 - smoothstep(0.3, 2.0, eL) * smoothstep(FISH_X.y - 0.3, FISH_X.y, mx);
+      float smin = FISH_T.a - FISH_B.w * backL + FISH_X.w * darkL;
+      if (!eye) disp = mix(disp, mx * mix(mix(FISH_T.rgb, FISH_C, backL), FISH_K, darkL), smoothstep(smin + 0.12, smin, sat));
       // see-through, soft at the outline: the silhouette fades over the last part of the curve
       float edge = smoothstep(0.0, 0.22, nv);
-      ${isFin ? 'float a = (0.30 + 0.35 * smoothstep(0.05, 0.6, length(E) * 0.05)) * edge; gl_FragColor = vec4(disp, a);' : 'gl_FragColor = vec4(disp, FISH_A * edge);'}
-    }`;
+      ${isFin
+    ? `float a = (code > 4.5 ? 0.16 : 0.42) * (1.0 - 0.75 * smoothstep(0.1, 1.0, h)) + 0.35 * lead * step(code, 1.5);
+      a *= (0.55 + 0.45 * smoothstep(0.05, 0.6, length(E) * 0.05)) * edge; gl_FragColor = vec4(disp, a);`
+    : 'gl_FragColor = vec4(disp, FISH_A * (1.0 - FISH_B.y * belly) * edge);'}
+    }`.replace(/isFin\(0\.0\)/g, isFin ? '0.0' : '1.0');
   const matBody = new THREE.ShaderMaterial({ uniforms: U, vertexShader: vert, fragmentShader: frag(false), transparent: true });
   const matFin = new THREE.ShaderMaterial({ uniforms: U, vertexShader: vert, fragmentShader: frag(true), transparent: true, depthWrite: false, side: THREE.DoubleSide });
   const meshBody = new THREE.InstancedMesh(geoWith(body), matBody, N);

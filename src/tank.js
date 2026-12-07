@@ -58,6 +58,56 @@ export async function loadTank(A, S) {
   g.setAttribute('aCol', new THREE.BufferAttribute(col, 4));
   g.setAttribute('aPh', new THREE.BufferAttribute(ph, 1));
   g.setAttribute('aLbOp', new THREE.BufferAttribute(lbop, 2));
+  // per vertex, packed in one float: 1 if the film's camera saw it (static.seen; without it all count as seen and the
+  // depth test decides), + 2 on the outer parts added for the turn (pass7_*: their stored light holds the lamp, its
+  // spill and the room), + 4 on those parts' cut faces against the side and back panes
+  const P7 = S.pass7 || {}, oldV = P7.static_old_verts ?? nv;
+  const seenV = new Float32Array(nv);
+  for (let i = 0; i < nv; i++) seenV[i] = (st.seen ? (st.seen[i] > 0 ? 1 : 0) : 1) + (i >= oldV ? 2 : 0);
+  for (const p of S.static.parts || []) if (/^pass7_.*cut_face/.test(p.name)) for (let i = p.v0; i < p.v0 + p.nv; i++) seenV[i] += 4;
+  // + 8 on the rock skins (the old Surround and the outer rock): seen from outside they take strata (see room())
+  for (const p of S.static.parts || []) if (p.name === 'Surround' || p.name === 'pass7_Surround_outer_rock') for (let i = p.v0; i < p.v0 + p.nv; i++) seenV[i] += 8;
+  // the outer drapes came out of the export with no colour (black) and solid: they take the colour and see-through
+  // of the front's drapes, vertex by vertex from a scattered pick of them
+  const partOf = (n) => (S.static.parts || []).find((p) => p.name === n);
+  const dOld = partOf('R_Wall_drapes'), dNew = partOf('pass7_R_Outer_drapes');
+  if (dOld && dNew) {
+    for (let i = dNew.v0; i < dNew.v0 + dNew.nv; i++) {
+      if (Math.max(st.col[i], st.col[nv + i], st.col[2 * nv + i]) >= 24) continue;
+      const j = dOld.v0 + ((Math.imul(i, 2654435761) >>> 0) % dOld.nv);
+      for (let k = 0; k < 3; k++) col[4 * i + k] = col[4 * j + k];
+      lbop[2 * i + 1] = 0.55;
+    }
+  }
+  g.setAttribute('aSeen', new THREE.BufferAttribute(seenV, 1));
+  // the ground line along the side and back panes (the top edge of those cut faces), as a table along each pane:
+  // rows left (along y), right (along y), back (along x); 256 steps over the cut faces' extent
+  const cutPart = (S.static.parts || []).find((p) => /^pass7_.*cut_face/.test(p.name));
+  let cut = null;
+  if (cutPart) {
+    let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+    for (let i = cutPart.v0; i < cutPart.v0 + cutPart.nv; i++) { x0 = Math.min(x0, pos[3 * i]); x1 = Math.max(x1, pos[3 * i]); y0 = Math.min(y0, pos[3 * i + 1]); y1 = Math.max(y1, pos[3 * i + 1]); }
+    const pts = [[], [], []];
+    for (let i = cutPart.v0; i < cutPart.v0 + cutPart.nv; i++) {
+      const x = pos[3 * i], y = pos[3 * i + 1], z = pos[3 * i + 2];
+      if (z < 0.002) continue;
+      if (x < x0 + 0.002) pts[0].push([y, z]); else if (x > x1 - 0.002) pts[1].push([y, z]); else if (y > y1 - 0.002) pts[2].push([x, z]);
+    }
+    const NT = 256, tab = new Float32Array(NT * 4 * 4);
+    pts.forEach((l, r) => {
+      l.sort((a, b) => a[0] - b[0]);
+      const [a0, a1] = r < 2 ? [y0, y1] : [x0, x1];
+      for (let k = 0; k < NT; k++) {
+        const a = a0 + (a1 - a0) * k / (NT - 1);
+        let z = l.length ? l[0][1] : 0;
+        for (let j = 1; j < l.length; j++) if (l[j][0] >= a) { const [pa, pz] = l[j - 1], [qa, qz] = l[j]; z = pz + (qz - pz) * Math.min(1, Math.max(0, (a - pa) / Math.max(qa - pa, 1e-6))); break; } else z = l[j][1];
+        tab[4 * (r * NT + k)] = z;
+      }
+    });
+    const tex = new THREE.DataTexture(tab, NT, 4, THREE.RGBAFormat, THREE.FloatType);
+    tex.minFilter = tex.magFilter = THREE.LinearFilter; tex.needsUpdate = true;
+    cut = { tex, box: new THREE.Vector4(x0, x1, y0, y1) };
+  }
   g.setIndex(new THREE.BufferAttribute(tri, 1));
   // ---- prototypes and their instances (sorted by prototype)
   const P = S.protos, per = S.tufts.per_proto;
@@ -91,15 +141,28 @@ export async function loadTank(A, S) {
       gg.setAttribute('normal', new THREE.BufferAttribute(nn, 3));
       gg.setAttribute('aAlb', new THREE.BufferAttribute(cc, 3));
       gg.setIndex(new THREE.BufferAttribute(new Uint16Array(pr.tri.subarray(3 * t0, 3 * (t0 + ntp))), 1));
-      const sl = (a, w) => new THREE.InstancedBufferAttribute(a.slice(w * i0, w * (i0 + cnt)), w);
-      gg.setAttribute('iPos', sl(iPos, 3)); gg.setAttribute('iQuat', sl(iQuat, 4)); gg.setAttribute('iScale', sl(iScale, 1));
-      gg.setAttribute('iLight', sl(iLight, 4)); gg.setAttribute('iDp', sl(iDp, 3)); gg.setAttribute('iDn', sl(iDn, 3));
-      gg.instanceCount = cnt;
-      groups.push({ geo: gg, name: P.names[p], kind: P.kind[p], count: cnt, tris: ntp });
+      // each prototype's run: the old tufts, the ones added for the turn, then (when the files have them) old ones
+      // kept only to cast the lamp's shadow as before: a group of their own, never drawn
+      const oldN = P7.tufts_old_per_proto ? P7.tufts_old_per_proto[p] : cnt, newN = P7.tufts_new_per_proto ? P7.tufts_new_per_proto[p] : cnt - oldN;
+      const shN = P7.tufts_shadow_per_proto ? P7.tufts_shadow_per_proto[p] : 0;
+      const mk = (j0, n, shadowOnly) => {
+        const g2 = shadowOnly ? new THREE.InstancedBufferGeometry() : gg;
+        if (shadowOnly) { for (const nm of ['position', 'normal', 'aAlb']) g2.setAttribute(nm, gg.attributes[nm]); g2.setIndex(gg.index); }
+        const sl = (a, w) => new THREE.InstancedBufferAttribute(a.slice(w * j0, w * (j0 + n)), w);
+        g2.setAttribute('iPos', sl(iPos, 3)); g2.setAttribute('iQuat', sl(iQuat, 4)); g2.setAttribute('iScale', sl(iScale, 1));
+        g2.setAttribute('iLight', sl(iLight, 4)); g2.setAttribute('iDp', sl(iDp, 3)); g2.setAttribute('iDn', sl(iDn, 3));
+        const iNew = new Float32Array(n); if (!shadowOnly) for (let k = oldN; k < n; k++) iNew[k] = 1;
+        g2.setAttribute('iNew', new THREE.InstancedBufferAttribute(iNew, 1));
+        g2.instanceCount = n; g2.userData.shadowOnly = shadowOnly;
+        if (tu.sector) g2.userData.sector = tu.sector.slice(j0, j0 + n);   // a bit per 45 deg sector of the turn: seen from there
+        groups.push({ geo: g2, name: P.names[p], kind: P.kind[p], count: n, tris: ntp, shadowOnly });
+      };
+      if (oldN + newN > 0) mk(i0, oldN + newN, false);
+      if (shN > 0) mk(i0 + oldN + newN, shN, true);
     }
     v0 += nvp; t0 += ntp; i0 += cnt;
   }
-  return { staticGeo: g, groups };
+  return { staticGeo: g, groups, hasSeen: !!st.seen, cut };
 }
 
 // ---------------------------------------------------------------- the lamp and the water, in GLSL
@@ -248,9 +311,10 @@ vec3 lampT3(vec3 P) {
 
 const STATIC_VS = /* glsl */`
 uniform float uSwT, uSwOn;
-attribute vec3 aLight; attribute vec4 aCol; attribute float aPh; attribute vec2 aLbOp;
-varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp;
+attribute vec3 aLight; attribute vec4 aCol; attribute float aPh; attribute vec2 aLbOp; attribute float aSeen;
+varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp; varying float vSeen;
 void main() {
+  vSeen = aSeen;
   vec3 p = position; vR = position;
   float w = aCol.w;
   if (w > 0.0 && uSwOn > 0.5) {       // the film's sway (assets/plants common.sway), from the same per-vertex amplitude and phase
@@ -262,10 +326,11 @@ void main() {
   gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
 }`;
 const TUFT_VS = /* glsl */`
-attribute vec3 aAlb; attribute vec3 iPos; attribute vec4 iQuat; attribute float iScale; attribute vec4 iLight; attribute vec3 iDp; attribute vec3 iDn;
-varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp;
+attribute vec3 aAlb; attribute vec3 iPos; attribute vec4 iQuat; attribute float iScale; attribute vec4 iLight; attribute vec3 iDp; attribute vec3 iDn; attribute float iNew;
+varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp; varying float vSeen;
 vec3 qrot(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 void main() {
+  vSeen = 1.0 + 2.0 * iNew;
   vec3 p = iPos + qrot(iQuat, position * iScale);
   vec3 n = normalize(normal); vec3 w = n * n;
   // the six stored directions, blended by the local normal (an ambient cube per tuft)
@@ -287,8 +352,8 @@ float grains(vec2 q, float k) { vec2 x = q * k, i = floor(x), f = fract(x);
 const SURF_FS = /* glsl */`
 ${WATER_GLSL}
 uniform sampler2D uStill, uFilmZ; uniform vec3 uFE, uFR, uFU, uFF; uniform vec2 uFT, uStillRange; uniform float uUseStill, uStillK, uLeanW;
-uniform vec3 uClipLo, uClipHi; uniform sampler2D uTopMap, uTopZ; uniform vec2 uTopX; uniform float uCutOn;
-varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp;
+uniform vec3 uClipLo, uClipHi; uniform sampler2D uTopMap, uTopZ; uniform vec2 uTopX; uniform float uCutOn, uFar, uHasSeen;
+varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp; varying float vSeen;
 ${GRAIN_GLSL}
 // The substrate pressed against the front pane (the set's own front face of the ground, below the film's frame): a
 // layer of dark soil under pale sand, lit only by the light that soaks down from the lit ground just behind the glass
@@ -303,10 +368,140 @@ vec3 cutFace(vec3 R) {
   // the light behind, over the sand's own colour there, soaking down
   return tp.rgb * alb * exp(-dz / 0.012) * smoothstep(-0.001, 0.0005, tp.a - R.z);
 }
+// The ground's faces against the side and back panes: the same dark soil in layers, a thin sandy cap of uneven
+// thickness under the ground line (uCutTop: its height along each pane), grain and a few small stones, lit only by
+// the room's dim cool light (uCutL), a little less low down.
+uniform sampler2D uCutTop; uniform vec4 uCutBox; uniform vec3 uCutL; uniform vec4 uRoom;
+vec3 cutSide(vec3 R) {
+  float row, a, a0, a1;
+  if (R.x < uCutBox.x + 0.002) { row = 0.0; a = R.y; a0 = uCutBox.z; a1 = uCutBox.w; }
+  else if (R.x > uCutBox.y - 0.002) { row = 1.0; a = R.y; a0 = uCutBox.z; a1 = uCutBox.w; }
+  else { row = 2.0; a = R.x; a0 = uCutBox.x; a1 = uCutBox.y; }
+  float top = texture2D(uCutTop, vec2((a - a0) / (a1 - a0) * (255.0 / 256.0) + 0.5 / 256.0, (row + 0.5) / 4.0)).r;
+  float dz = top - R.z;
+  // the cap: 1.5 to 6 mm of sand, its lower edge wandering
+  float capT = 0.0015 + 0.0045 * vnz(vec3(a * 45.0, row * 7.1, 0.5)) + 0.0008 * vnz(vec3(a * 400.0, row, 2.0));
+  float g = grains(vec2(a, R.z), 1300.0), p = grains(vec2(a, R.z) + 3.1, 700.0);
+  // the soil: bands that lean and wander (darker peat, browner grit), finer grain inside each
+  float lean = R.z * 0.35 + 0.004 * vnz(vec3(a * 9.0, row, 4.0)) + a * 0.02;
+  float band = vnz(vec3(a * 6.0, lean * 380.0, row * 3.3)), fine = vnz(vec3(a * 30.0, lean * 1500.0, row + 1.7));
+  vec3 alb = mix(vec3(0.045, 0.034, 0.026), vec3(0.15, 0.115, 0.08), smoothstep(0.25, 0.8, 0.7 * band + 0.3 * fine));
+  alb *= 0.55 + 0.9 * g;
+  // small stones: one in a few 7 mm cells, an oval of its own tone with a dark rim
+  vec2 sq = vec2(a, R.z) * 140.0, si = floor(sq), sf = fract(sq) - 0.5;
+  float sh = hs2(si + row * 17.0);
+  if (sh > 0.93 && dz > 0.004) {
+    vec2 so = (vec2(hs2(si + 3.7), hs2(si + 9.1)) - 0.5) * 0.4; float r = length((sf - so) * vec2(1.0, 1.5)) / (0.14 + 0.22 * hs2(si + 5.3));
+    vec3 st = mix(vec3(0.10, 0.095, 0.085), vec3(0.24, 0.21, 0.17), hs2(si + 1.1)) * (0.85 + 0.3 * g) * (1.1 - 0.4 * dot(sf - so, vec2(0.6, -0.8)));
+    alb = mix(alb, st * (1.0 - 0.6 * smoothstep(0.55, 1.0, r)), 1.0 - smoothstep(0.92, 1.05, r));
+  }
+  // the cap: a damp, sandy brown, lighter in its top millimetre
+  vec3 sand = vec3(0.46, 0.32, 0.15) * (0.55 + 0.7 * g) * (0.8 + 0.4 * p) * (0.85 + 0.25 * smoothstep(0.0, 0.0012, capT - dz));
+  alb = mix(alb, sand, smoothstep(capT + 0.0005, capT - 0.0005, dz));
+  float low = 0.75 + 0.25 * smoothstep(0.0, 0.04, R.z);
+  return uCutL * alb * low * step(-0.0005, dz);
+}
+// The room's dim cool light, through the side and back panes and from above at the back (the Blender scene's four
+// area lights): what faces a pane, falling off over a few centimetres inward from it (uRoomK: strength, fall-off
+// length, the top light's share)
+uniform vec4 uRoomK; uniform vec3 uRoomC; uniform float uNewW;
+float hc2(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec3 room(vec3 R, vec3 n) {
+  float l = uRoomK.y;
+  float e = (0.12 + 0.88 * max(-n.x, 0.0)) * exp(-max(R.x - uCutBox.x, 0.0) / l)
+          + (0.12 + 0.88 * max(n.x, 0.0)) * exp(-max(uCutBox.y - R.x, 0.0) / l)
+          + (0.12 + 0.88 * max(n.y, 0.0)) * exp(-max(uCutBox.w - R.y, 0.0) / l)
+          + uRoomK.z * (0.12 + 0.88 * max(dot(n, vec3(0.0, 0.5, 0.866)), 0.0)) * exp(-max(uCutBox.w - R.y, 0.0) / (2.0 * l)) * smoothstep(0.15, 0.40, R.z);
+  // lifted on the back's outer faces (uRoom.x)
+  float back = smoothstep(0.1, 0.6, n.y) * smoothstep(uCutBox.w - 0.06, uCutBox.w - 0.02, R.y);
+  return uRoomC * uRoomK.x * e * (1.0 + (uRoom.x - 1.0) * back);
+}
+// the rock's own strata where the room light shows it: leaning bands of lighter and darker stone
+float strata(vec3 R) {
+  float lean = R.z + 0.18 * R.x - 0.10 * R.y + 0.006 * vnz(R * 40.0);
+  float b = vnz(vec3(lean * 160.0, R.x * 8.0 + R.y * 8.0, 1.3)), f = vnz(R * 420.0);
+  return 0.6 + 0.8 * smoothstep(0.15, 0.9, b) * (0.7 + 0.6 * f);
+}
+// The outer sides' stills (up to three cameras outside the left, back and right panes), projected like the film's:
+// each camera's picture only where that camera met the surface first (its depth picture, uSideZ: the three side by
+// side) and faced it, softly at its frame's edge; where two are valid, blended by how squarely each faced the surface.
+// uSideA: the three pictures side by side; uST: tan of the half angles and the frame's shift; uSideEnc: x 1 for the
+// film's log encoding (y, z its range), else sRGB; w the exposure. Out: the baked light, and its coverage in a.
+uniform sampler2D uSideA, uSideZ, uSideB; uniform vec3 uFbK; uniform float uSideN, uSideLT; uniform vec3 uSE[3], uSR[3], uSU[3], uSF[3]; uniform vec4 uST[3];
+uniform vec2 uSideZpx; uniform vec4 uSideEnc;
+vec3 sideDec(vec3 v) { return uSideEnc.w * (uSideEnc.x > 0.5 ? max(exp2(v * (uSideEnc.z - uSideEnc.y) + uSideEnc.y) - exp2(uSideEnc.y), 0.0) : pow(v, vec3(2.2))); }
+// fill (out): where no camera met the surface first (a recess, the inside seen through an opening from another angle),
+// what the cameras' pictures show around that place, blurred (uSideB): the colour and level of the surroundings, and
+// its weight in fill's own .a
+vec4 sideStill(vec3 R, vec3 n, out vec4 fill) {
+  vec3 acc = vec3(0.0), fa = vec3(0.0); float bs = 0.0, W = 0.0, fs = 0.0, FW = 0.0;
+  for (int i = 0; i < 3; i++) {
+    if (float(i) >= uSideN) break;
+    vec3 d = R - uSE[i]; float z = dot(d, uSF[i]); if (z < 0.02) continue;
+    vec2 q = vec2(dot(d, uSR[i]), dot(d, uSU[i])) / (z * uST[i].xy) - uST[i].zw;
+    if (abs(q.x) >= 1.0 || abs(q.y) >= 1.0) continue;
+    vec2 uv = 0.5 + 0.5 * q, ua = vec2((float(i) + clamp(uv.x, 0.001, 0.999)) / 3.0, 1.0 - uv.y);
+    float edge = 1.0 - smoothstep(0.9, 1.0, max(abs(q.x), abs(q.y)));
+    float f = abs(dot(n, normalize(uSE[i] - R)));
+    // the blurred surroundings count for any camera whose frame holds the place (squarer cameras more)
+    float fw = edge * (0.15 + f * f); fa += sideDec(texture2D(uSideB, ua).rgb) * fw; fs += fw; FW = max(FW, edge);
+    // (facing first: the depth taps only where this camera could count)
+    if (f <= 0.08) continue;
+    // the farthest of five nearest depths (the middle and the four diagonals)
+    vec2 tz = vec2((float(i) + uv.x) / 3.0, uv.y), o = uSideZpx;
+    float zm = max(max(texture2D(uSideZ, tz).r, max(texture2D(uSideZ, tz + o).r, texture2D(uSideZ, tz - o).r)),
+                   max(texture2D(uSideZ, tz + vec2(o.x, -o.y)).r, texture2D(uSideZ, tz + vec2(-o.x, o.y)).r));
+    if (zm <= 0.0) continue;
+    float tol = 0.003 + 0.008 * z;
+    float vis = 1.0 - smoothstep(0.5 * tol, tol, z - zm);
+    float w = vis * smoothstep(0.08, 0.3, f) * edge;
+    if (w <= 0.0) continue;
+    float b = w * f * f; acc += sideDec(texture2D(uSideA, ua).rgb) * b; bs += b; W = max(W, w);
+  }
+  fill = fs > 0.0 ? vec4(fa / fs, FW) : vec4(0.0);
+  return bs > 0.0 ? vec4(acc / bs, W) : vec4(0.0);
+}
+// what no picture holds, kept in the family of its surroundings: a shadowed share of the blurred pictures around it,
+// broken up a little (so a recess reads as moss in shade, not a hole); and anything brighter than lit moss held down
+// and kept coloured (uFbK: x the level above which light is compressed, y the slope above it, z the fill's share)
+vec3 holdLit(vec3 c, vec3 alb, float k) {
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722)); if (l <= uFbK.x) return c;
+  float m = uFbK.x + (l - uFbK.x) * uFbK.y;
+  vec3 tint = alb / max(dot(alb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+  return mix(c, mix(c, l * tint, 0.5) * (m / l), k);
+}
+vec3 shadeFill(vec3 R, vec4 fill) {
+  float br = 0.75 + 0.5 * vnz(R * 260.0) * (0.7 + 0.6 * vnz(R * 900.0 + 3.1));
+  return fill.rgb * uFbK.z * br;
+}
 void main() {
   // the tank's panes: what lies outside them is not drawn
   if (any(lessThan(vR, uClipLo)) || any(greaterThan(vR, uClipHi))) discard;
+  // the packed flags (see the loader): film camera saw it, an outer part added for the turn, a side or back cut face
+  float fRock = step(7.5, vSeen), f0 = vSeen - 8.0 * fRock;
+  float fCut = step(3.5, f0), fRem = f0 - 4.0 * fCut, fNew = step(1.5, fRem), fSeen = fRem - 2.0 * fNew;
+  float rk = fRock > 0.5 ? strata(vR) : 1.0;
+  vec3 gn = normalize(cross(dFdx(vR), dFdy(vR))); if (dot(gn, cameraPosition - vR) < 0.0) gn = -gn;
+  // the outer parts fade in as the view leaves the rest range (uNewW, 0 there: the rest view as it was)
+  if (fNew > 0.5 && hc2(gl_FragCoord.xy + 17.0) >= uNewW) discard;
+  if (fNew > 0.5) {
+    // the outer parts. Their stored light holds the lamp and its warm spill: no live lamp term (which would darken or
+    // double it), only the water's loss and a share (uRoom.y) that brings the top ledges' spill to the Blender
+    // renders' level. The room's cool light did not reach the bake, so it is added here (room(); strata on rock)
+    if (fCut > 0.5) { gl_FragColor = vec4(cutSide(vR), 1.0); return; }
+    vec3 c = vL * (gl_FrontFacing ? 1.0 : vLbOp.x) * vA * uRoom.y * lampT(vP);
+    c += vA * rk * room(vR, gn);
+    // where a side still covers it, the still's baked light instead (lamp, spill and room are in it: nothing added)
+    if (uSideN > 0.5) {
+      vec4 fl, s = sideStill(vR, gn, fl);
+      c = mix(holdLit(c, vA, 1.0), shadeFill(vR, fl), fl.a);
+      c = mix(c, s.rgb * (uSideLT > 0.5 ? vec3(lampT(vP)) : vec3(1.0)), s.a);
+    }
+    gl_FragColor = vec4(c == c ? clamp(c, 0.0, 64.0) : vec3(0.0), vLbOp.y);
+    return;
+  }
   vec3 c = vL * (gl_FrontFacing ? 1.0 : vLbOp.x) * vA; float op = vLbOp.y; bool seen = false;
+  vec3 cB = c; float opB = op, wG = 0.0; vec3 scG = vec3(0.0);
   vec3 d = vR - uFE; float z = dot(d, uFF);
   if (uUseStill > 0.5 && z > 0.02) {
     vec2 q = vec2(dot(d, uFR), dot(d, uFU)) / (z * uFT);
@@ -316,6 +511,16 @@ void main() {
       for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { float t = texture2D(uFilmZ, zu + vec2(float(i), float(j)) * zp).r; zm = max(zm, t); z0 = t > 0.0 ? min(z0, t) : z0; }
       vec3 v = texture2D(uStill, vec2(0.5 + 0.5 * q.x, 0.5 - 0.5 * q.y)).rgb;
       vec3 sc = uStillK * max(exp2(v * (uStillRange.y - uStillRange.x) + uStillRange.x) - exp2(uStillRange.x), 0.0);
+      if (uFar > 0.0 && z0 < 1e8) {
+        // away from the front range: the still only where the film's camera met this surface first (its depth, close),
+        // on the side facing that camera, inside its frame (and where the files mark it seen), with soft edges
+        float tol = 0.003 + 0.008 * z;
+        vec3 gn = cross(dFdx(vR), dFdy(vR));
+        float facing = smoothstep(0.0, 0.15, dot(gn, cameraPosition - vR) * dot(gn, uFE - vR) / max(dot(gn, gn) * length(cameraPosition - vR) * length(uFE - vR), 1e-12));
+        float edge = 1.0 - smoothstep(0.9, 1.0, max(abs(q.x), abs(q.y)));
+        wG = (1.0 - smoothstep(0.5 * tol, tol, z - zm)) * facing * edge * (uHasSeen > 0.5 ? fSeen : 1.0);
+      }
+      scG = sc;
       if (z0 > 1e8) {
         // the film's camera saw nothing here (the gap between leaflets at rest): a leaf the sway brings in keeps
         // its stored light
@@ -330,7 +535,22 @@ void main() {
   }
   // the still holds the lamp's light as the film's camera saw it: only the water's loss on the way down is added
   // (the bake has neither); the moving dapple goes on the stored light only
-  vec3 o = c * (seen ? lampT(vP) : surfLive(vP));
+  vec3 o;
+  if (uFar <= 0.0) o = c * (seen ? lampT(vP) : surfLive(vP));
+  else {
+    // turned past the front range (where the film's place no longer stands in: the old test is all or nothing there),
+    // the old test and the new one blended, and each light worked out only where it is used
+    float w = mix(seen ? 1.0 : 0.0, wG, uFar);
+    // what the film's camera did not take: a side still where one covers it (its baked light alone), else the stored light
+    float ws = 0.0; vec3 fb = vec3(0.0);
+    if (w < 1.0) {
+      fb = cB * surfLive(vP) + uFar * vA * rk * room(vR, gn);
+      fb = holdLit(fb, vA, uFar);
+      if (uSideN > 0.5) { vec4 fl, s = sideStill(vR, gn, fl); ws = s.a * uFar; fb = mix(fb, s.rgb * (uSideLT > 0.5 ? vec3(lampT(vP)) : vec3(1.0)), ws); }
+    }
+    o = fb * (1.0 - w) + (w > 0.0 ? scG * lampT(vP) * w : vec3(0.0));
+    op = mix(mix(opB, 1.0, ws), 1.0, w); seen = w + ws * (1.0 - w) > 0.5;
+  }
   if (uCutOn > 0.5 && !seen && vR.y < 0.0012 && vR.z < 0.045) o = cutFace(vR);
   gl_FragColor = vec4(o == o ? clamp(o, 0.0, 64.0) : vec3(0.0), op);   // a stray tuft's stored light can be out of range
 }`;
@@ -338,12 +558,16 @@ void main() {
 // of a shadow); 1, the depth along the film camera's axis (strands under half covering do not hide what is behind);
 // 2, the surface's place
 const DEPTH_FS = /* glsl */`
-uniform vec3 uLP, uFE, uFF, uClipLo, uClipHi; uniform float uDepthMode;
-varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp;
+uniform vec3 uLP, uFE, uFF, uClipLo, uClipHi; uniform float uDepthMode, uNewW, uNewSh, uZAll;
+varying vec3 vP; varying vec3 vR; varying vec3 vL; varying vec3 vA; varying vec2 vLbOp; varying float vSeen;
 float hc(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
 void main() {
   if (any(lessThan(vR, uClipLo)) || any(greaterThan(vR, uClipHi))) discard;
-  if (uDepthMode > 1.5) { if (vLbOp.y < 0.5) discard; gl_FragColor = vec4(vR, 1.0); return; }   // where the surface is
+  // the outer parts added for the turn: never in the film camera's depth (it did not see them), in the lamp's only
+  // with uNewSh, and in the place picture only as far as they are drawn (uNewW)
+  float f0 = vSeen - 8.0 * step(7.5, vSeen); bool isNew = f0 - 4.0 * step(3.5, f0) > 1.5;
+  if (isNew && (uDepthMode > 1.5 ? hc(gl_FragCoord.xy + 17.0) >= uNewW : uDepthMode > 0.5 ? uZAll < 0.5 : uNewSh < 0.5)) discard;
+  if (uDepthMode > 1.5) { if (vLbOp.y < 0.5) discard; gl_FragColor = vec4(vR, 1.0 + vSeen); return; }   // where the surface is (w: 1 + its flags)
   if (uDepthMode > 0.5) { if (vLbOp.y < 0.5) discard; gl_FragColor = vec4(dot(vR - uFE, uFF), 0.0, 0.0, 1.0); return; }
   if (hc(gl_FragCoord.xy) > vLbOp.y) discard; float d = length(vP - uLP); gl_FragColor = vec4(d, d * d, 0.0, 1.0);
 }`;
@@ -353,7 +577,15 @@ export function makeTankMeshes(T, WU) {
     uFE: { value: new THREE.Vector3() }, uFR: { value: new THREE.Vector3() }, uFU: { value: new THREE.Vector3() }, uFF: { value: new THREE.Vector3() },
     uFT: { value: new THREE.Vector2() }, uStillRange: { value: new THREE.Vector2(-14, 3) }, uStillK: { value: 1 }, uLeanW: { value: 0 },
     uClipLo: { value: new THREE.Vector3(-1, -1, -1) }, uClipHi: { value: new THREE.Vector3(2, 2, 2) },
-    uTopMap: { value: null }, uTopZ: { value: null }, uTopX: { value: new THREE.Vector2(0, 1) }, uCutOn: { value: 0 } };
+    uTopMap: { value: null }, uTopZ: { value: null }, uTopX: { value: new THREE.Vector2(0, 1) }, uCutOn: { value: 0 }, uFar: { value: 0 }, uHasSeen: { value: 0 },
+    uCutTop: { value: T.cut ? T.cut.tex : null }, uCutBox: { value: T.cut ? T.cut.box : new THREE.Vector4(0, 1, 0, 1) },
+    uCutL: { value: new THREE.Vector3(0.60, 0.70, 0.92).multiplyScalar(0.042) }, uRoom: { value: new THREE.Vector4(1.5, 0.65, 0, 0) },
+    uRoomK: { value: new THREE.Vector4(0.12, 0.016, 0.5, 0) }, uRoomC: { value: new THREE.Vector3(0.60, 0.70, 0.92) },
+    uNewW: { value: 1 }, uNewSh: { value: 1 }, uZAll: { value: 0 },
+    uSideA: { value: null }, uSideZ: { value: null }, uSideB: { value: null }, uFbK: { value: new THREE.Vector3(0.03, 0.15, 0.6) }, uSideN: { value: 0 }, uSideLT: { value: 0 },
+    uSE: { value: [0, 1, 2].map(() => new THREE.Vector3()) }, uSR: { value: [0, 1, 2].map(() => new THREE.Vector3()) },
+    uSU: { value: [0, 1, 2].map(() => new THREE.Vector3()) }, uSF: { value: [0, 1, 2].map(() => new THREE.Vector3()) },
+    uST: { value: [0, 1, 2].map(() => new THREE.Vector4(1, 1, 0, 0)) }, uSideZpx: { value: new THREE.Vector2() }, uSideEnc: { value: new THREE.Vector4(0, -14, 3, 1) } };
   const U = Object.assign({}, WU, swU);
   const mk = (vs, fs) => new THREE.ShaderMaterial({ uniforms: U, vertexShader: vs, fragmentShader: fs, side: THREE.DoubleSide, alphaToCoverage: fs === SURF_FS });
   const matS = mk(STATIC_VS, SURF_FS), depS = mk(STATIC_VS, DEPTH_FS);
@@ -368,41 +600,19 @@ export function makeTankMeshes(T, WU) {
   }
   // black, the panes' cut kept: what hides the tufts in the pictures that decide which tufts are drawn
   group.userData.occluder = new THREE.ShaderMaterial({ uniforms: U, vertexShader: STATIC_VS, side: THREE.DoubleSide,
+    fragmentShader: `uniform vec3 uClipLo, uClipHi; uniform float uNewW; varying vec3 vR; varying float vSeen;
+      void main() { if (any(lessThan(vR, uClipLo)) || any(greaterThan(vR, uClipHi))) discard;
+        float f0 = vSeen - 8.0 * step(7.5, vSeen); if (uNewW < 0.5 && f0 - 4.0 * step(3.5, f0) > 1.5) discard;   // (the outer parts hide only where drawn)
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); }` });
+  // the tufts in two steps (a depth pre-pass): their depth alone, then their light only where that depth is, so the
+  // costly shading runs once per covered sample instead of once per layer of leaves
+  group.userData.tuftPre = new THREE.ShaderMaterial({ uniforms: U, vertexShader: TUFT_VS, side: THREE.DoubleSide, colorWrite: false,
     fragmentShader: `uniform vec3 uClipLo, uClipHi; varying vec3 vR;
-      void main() { if (any(lessThan(vR, uClipLo)) || any(greaterThan(vR, uClipHi))) discard; gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); }` });
+      void main() { if (any(lessThan(vR, uClipLo)) || any(greaterThan(vR, uClipHi))) discard; gl_FragColor = vec4(0.0); }` });
+  group.userData.tuftEq = new THREE.ShaderMaterial({ uniforms: U, vertexShader: TUFT_VS, fragmentShader: SURF_FS, side: THREE.DoubleSide,
+    alphaToCoverage: true, depthWrite: false });
   group.userData.setDepth = (on) => group.children.forEach((m) => { m.material = on ? m.userData.dep : m.userData.mat; });
   group.userData.U = U;
   return group;
 }
 
-// The scape where it meets the side and back panes: its own outer faces as they were built (the film's set had them
-// facing its wider glass), pressed onto the pane. uMap holds their light, rendered once from outside (uMapVP), and a
-// granular soil and moss texture breaks it up at the scale of grains.
-export function makeDressing(planes) {
-  const mats = [];
-  const group = new THREE.Group();
-  for (const pl of planes) {
-    const mat = new THREE.ShaderMaterial({
-      uniforms: { uMap: { value: pl.map }, uMapVP: { value: pl.vp } },
-      side: THREE.DoubleSide,
-      vertexShader: `varying vec3 vW; void main() { vW = (modelMatrix * vec4(position, 1.0)).xyz; gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0); }`,
-      fragmentShader: `uniform sampler2D uMap; uniform mat4 uMapVP; varying vec3 vW;
-        ${WATER_GLSL}
-        ${GRAIN_GLSL}
-        void main() {
-          vec4 q = uMapVP * vec4(vW, 1.0); vec2 uv = q.xy / q.w * 0.5 + 0.5;
-          vec3 c = vec3(0.0); float wt = 0.0;
-          // a little softened: the faces' light seen through soil and moss pressed flat
-          for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 o = vec2(float(i), float(j)) / vec2(textureSize(uMap, 0)); c += texture2D(uMap, uv + o).rgb; wt += 1.0; }
-          c /= wt;
-          vec2 t = vec2(vW.y + vW.x, vW.z);
-          float g = grains(t, 1500.0), m = vnz(vec3(t * 260.0, 0.5)), b = vnz(vec3(t * 55.0, 2.5));
-          c *= (0.35 + 0.9 * g) * (0.55 + 0.9 * m) * (0.6 + 0.8 * b);
-          gl_FragColor = vec4(c, 1.0);
-        }`,
-    });
-    const m = new THREE.Mesh(pl.geo, mat); m.frustumCulled = false;
-    group.add(m); mats.push(mat);
-  }
-  return group;
-}

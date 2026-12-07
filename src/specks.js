@@ -68,14 +68,17 @@ export function makeSpecks(cam, U, count) {
         vec3 lin = vec3(0.85, 0.88, 0.85) / PI * E * fw * cover * ${SPK.gain.toFixed(3)};
         vCol = gradeLin(lin, liftAt(P)) - gradeLin(vec3(0.0), liftAt(P));
         if (P.z > 0.418 || P.z < 0.0) vCol = vec3(0.0);
+        // a speck too dim to move the picture by a quarter of a level is not drawn at all
+        if (max(vCol.r, max(vCol.g, vCol.b)) < 0.25 / 255.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; }
       }`,
     fragmentShader: /* glsl */`
       uniform sampler2D uSceneDepth; uniform vec2 uRes;
       varying vec3 vCol;
       void main() {
-        if (gl_FragCoord.z > texture2D(uSceneDepth, gl_FragCoord.xy / uRes).r + 1e-6) discard;
         vec2 c = gl_PointCoord - 0.5; float r = dot(c, c) * 4.0;
         float a = exp(-r * 2.24);
+        if (a * max(vCol.r, max(vCol.g, vCol.b)) < 0.25 / 255.0) discard;     // too dim to show: no depth read, no blend
+        if (gl_FragCoord.z > texture2D(uSceneDepth, gl_FragCoord.xy / uRes).r + 1e-6) discard;
         gl_FragColor = vec4(vCol * a, 1.0);
       }`,
     transparent: true, depthWrite: false,

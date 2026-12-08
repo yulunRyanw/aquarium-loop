@@ -60,9 +60,18 @@ const SOFT = 0.5;                     // used where the map is not (the debug or
 const SOFT_RANGE = [0.3, 2.0];        // assets/soft.png's 0 and 255
 // the still's light over the film's: an exposure fitted to the clip (a still with the water surface in matches one without)
 const STILL_K = 0.88;
-// the side stills at the page's level: one stop over the front still's constant brings their moss fill (24 left and right,
-// 28 at the back, as rendered) to the same levels in the page, through the same grade
-const SIDE_K = 2.0;
+// the side stills decode as the front still does (SIDE_K 1: where a surface is in both, the side stills read as bright
+// as the front one, or brighter; they are not under-exposed). The flanks are simply lit little by the one lamp, so
+// the page shows them brighter, by one level (SIDE_LEVEL, into uSideEnc.w), and gives them their own grade before the
+// shared one (SIDE_G: the darks' colour push, the level it fades out over, the shoulder's knee, the steepening; see sideStill)
+const SIDE_K = 1.0;
+const SIDE_LEVEL = 4.8;
+const SIDE_G = [1.4, 0.03, 0.12, 2.8];
+// the outer parts fade in over this yaw range (the rest range and its nudges end before it)
+const NEW_FADE = [24, 32];
+const SIDE_F = [0.35, 0.05, 0.03];   // the sides toward the front pane: the level at the pane, over how far it eases; the floor's cap
+const FILM_K = [0.0003, 0.12, 0.20, 0.25];   // the back film from behind: base, sheen, the table's reach behind it, the glow's share
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 // the film's depth of field: the projected still already holds it (Cycles rendered it with the film camera's lens),
 // so the page adds none (DOF_K 0 skips the pass; DOF_K scales its blur circles).
 const DOF_K = 0.0;
@@ -86,7 +95,9 @@ const FSQ_VS = 'varying vec2 vUv; void main(){ vUv = position.xy * 0.5 + 0.5; gl
 async function loadSides(dir) {
   let J;
   try { const r = await fetch(dir + 'sidecams.json', { cache: 'no-store' }); if (!r.ok) return null; J = await r.json(); } catch (_) { return null; }
-  const cl = J.cams || J.cameras || [], cams = (Array.isArray(cl) ? cl : Object.entries(cl).map(([k, c]) => Object.assign({ name: k }, c))).slice(0, 3); if (!cams.length) return null;
+  // any number of cameras (up to eight); none behind the back pane, which is filmed black outside
+  const cl = J.cams || J.cameras || [], cams = (Array.isArray(cl) ? cl : Object.entries(cl).map(([k, c]) => Object.assign({ name: k }, c)))
+    .filter((c) => (c.side || c.name) !== 'back').slice(0, 8); if (!cams.length) return null;
   return { J, cams, ims: await Promise.all(cams.map((c) => loadImage(dir + c.file))) };
 }
 function sideCam(c, im) {
@@ -175,6 +186,7 @@ async function main() {
   const eR = new THREE.Vector3(), eU = new THREE.Vector3();
   const FAR = tank.userData.U.uFar, FZ = { value: null };
   let setSector = () => {};
+  const NEW_T0 = Math.min(...(S.static.parts || []).filter((p) => /^pass[78]_/.test(p.name)).map((p) => p.t0), Infinity);
   function setView() {
     if (ORBIT) return;
     const yaw = wrapYaw(view.yaw + view.nudgeY), pitch = view.pitch + view.nudgeP;
@@ -191,10 +203,13 @@ async function main() {
     // assume (its projected still, its gaps and openings) is tested properly here
     FAR.value = THREE.MathUtils.smoothstep(Math.abs(yaw), 32, 42);
     // the outer parts added for the turn fade in past the rest range (the rest view and its nudges stay as they were)
-    tank.userData.U.uNewW.value = THREE.MathUtils.smoothstep(Math.abs(yaw), 18, 28);
-    const sh = Math.abs(yaw) > 23 ? 1 : 0;
+    tank.userData.U.uNewW.value = THREE.MathUtils.smoothstep(Math.abs(yaw), NEW_FADE[0], NEW_FADE[1]);
+    const sh = Math.abs(yaw) > (NEW_FADE[0] + NEW_FADE[1]) / 2 ? 1 : 0;
     if (shReady && sh !== tank.userData.U.uNewSh.value) shadowPass(sh);
     setSector(yaw, pitch);
+    // (in the rest range the outer parts are all discarded: the static mesh is drawn up to them only)
+    tank.userData.setRest(tank.userData.U.uNewW.value <= 0 && FAR.value <= 0);
+    if (!S.static.sector_ranges && Number.isFinite(NEW_T0)) tank.children[0].geometry.setDrawRange(0, tank.userData.U.uNewW.value > 0 ? Infinity : NEW_T0 * 3);
   }
   // the scape is cut at the panes; the lamp's shadow and the film camera's depth keep the film's whole set
   const clip = (on) => { tank.userData.U.uClipLo.value.set(on ? IN.x0 : -1, on ? IN.y0 : -1, -1); tank.userData.U.uClipHi.value.set(on ? IN.x1 : 2, on ? IN.y1 : 2, 2); };
@@ -393,6 +408,17 @@ async function main() {
         // turned round, the beam is seen through the openings at full length: held to a glow (a soft shoulder), so the
         // lit moss behind it still shows
         S *= 1.0 / (1.0 + uFar * 20.0 * dot(S, vec3(0.2126, 0.7152, 0.0722)));
+        // the glow is a picture-space stand-in that holds only for views in through the front pane: turned, it fades
+        // out toward the front pane's edges and is nothing through the side panes or over the rim
+        if (uFar > 0.0) {
+          vec4 vv = uInvProj * vec4(vUv * 2.0 - 1.0, 1.0, 1.0); vv /= vv.w; vec3 dr = normalize((uCamW * vv).xyz - uEye);
+          float fw = 0.0;
+          if (dr.y > 1e-4 && uEye.y < 0.0) {
+            vec3 Pf = uEye + dr * (-uEye.y / dr.y);
+            fw = smoothstep(0.0, 0.03, min(Pf.x - ${IN.x0.toFixed(4)}, ${IN.x1.toFixed(4)} - Pf.x)) * smoothstep(0.0, 0.01, Pf.z) * (1.0 - smoothstep(uWater - 0.01, uWater, Pf.z));
+          }
+          S *= mix(1.0, fw, uFar);
+        }
         // turned away from the film's place: where the surface stands nearer than the beam (a wall in front of it), the
         // blurred glow cannot sit on it (facing front uLeanW is 0 and nothing changes)
         if (uLeanW > 0.0) {
@@ -508,10 +534,10 @@ async function main() {
   const G6 = GLASS.toFixed(4);
   const glassMat = new THREE.ShaderMaterial({
     uniforms: Object.assign(camU(), { tLin: { value: rtLin.texture }, tQ: { value: rtQB.texture }, uVP: { value: new THREE.Matrix4() },
-      uEdge: { value: new THREE.Vector4(0.22, 0.62, 0.42, 1.0) }, uMean: { value: 0.01 }, uTableK: { value: 0.55 } }),
+      uEdge: { value: new THREE.Vector4(0.22, 0.62, 0.42, 1.0) }, uMean: { value: 0.01 }, uTableK: { value: 0.55 }, uFilm: { value: new THREE.Vector4(...FILM_K) }, uFar: FAR }),
     vertexShader: FSQ_VS,
     fragmentShader: /* glsl */`
-      uniform sampler2D tDepth, tLin, tQ; uniform mat4 uInvProj, uCamW, uVP; uniform vec3 uEye; uniform vec4 uEdge; uniform float uMean, uTableK; varying vec2 vUv;
+      uniform sampler2D tDepth, tLin, tQ; uniform mat4 uInvProj, uCamW, uVP; uniform vec3 uEye; uniform vec4 uEdge, uFilm; uniform float uMean, uTableK, uFar; varying vec2 vUv;
       const vec3 ILO = vec3(${IN.x0.toFixed(4)}, ${IN.y0.toFixed(4)}, 0.0), IHI = vec3(${IN.x1.toFixed(4)}, ${IN.y1.toFixed(4)}, ${IN.z1.toFixed(4)});
       const float G = ${G6}, WL = ${S.water.toFixed(4)};
       const vec3 BLO = ILO - vec3(G, G, G), BHI = vec3(IHI.xy + vec2(G), IHI.z);
@@ -529,8 +555,28 @@ async function main() {
       // a pane's edge seen end-on (or the light caught inside the glass at the rim): the long path through green
       // glass, lit by the tank's light just inside it
       vec3 edgeL(vec2 uv, float k) { vec3 l = texture2D(tQ, uv).rgb; return uEdge.rgb * (dot(l, vec3(0.3, 0.5, 0.2)) * 0.18 + uMean * 0.03) * k; }
+      // the back pane's black film, from behind: a glossy near-black sheet. What it mirrors is the dim room: a faint
+      // cool sheen, brighter toward the ceiling; below the horizon the dark satin table, its far edge a soft lighter
+      // line, and near the tank's foot the tank's own glow on it (uFilm: x the base, y the sheen, z the table's
+      // reach from the back pane, w the glow's share of the tank's mean light)
+      vec3 filmOut(vec3 Pe, vec3 d, vec2 uv) {
+        vec3 r = reflect(d, vec3(0.0, 1.0, 0.0)); float fr = fres(abs(d.y));
+        vec3 cool = vec3(0.60, 0.70, 0.92);
+        vec3 env = cool * uFilm.y * (0.25 + 0.75 * smoothstep(-0.02, 0.4, r.z));
+        if (r.z < 0.0) {
+          vec3 Pt = Pe + r * ((-G - Pe.z) / r.z);
+          float dy = Pt.y - BHI.y;
+          float onT = 1.0 - smoothstep(uFilm.z - 0.03, uFilm.z + 0.03, dy);
+          float edge = exp(-pow((dy - uFilm.z) / 0.02, 2.0));
+          float near = exp(-max(dy, 0.0) / 0.03) * smoothstep(BLO.x - 0.03, BLO.x, Pt.x) * (1.0 - smoothstep(BHI.x, BHI.x + 0.03, Pt.x));
+          vec3 tab = cool * uFilm.y * (0.3 * onT + 0.9 * edge) + vec3(1.0, 0.82, 0.6) * uFilm.w * uMean * near * 40.0;
+          env = mix(env, tab, smoothstep(0.01, -0.04, r.z));
+        }
+        return vec3(uFilm.x) + env * fr;
+      }
       // what a ray entering the glass at Pe through the face with normal n shows, given what lies behind (behind)
-      vec3 glass(vec3 Pe, vec3 d, vec3 n, vec3 behind, vec2 uv) {
+      // (film: false for the ray leaving through a pane from inside)
+      vec3 glassF(vec3 Pe, vec3 d, vec3 n, vec3 behind, vec2 uv, bool film) {
         float c = abs(dot(d, n));
         vec3 dr = refract(d, n, 1.0 / 1.5);
         float cr = abs(dot(dr, n));
@@ -547,6 +593,7 @@ async function main() {
         // the face's own edges: the front and back panes run the full width, the side panes sit between them
         if (!front && (Pe.y < ILO.y || Pe.y > IHI.y)) return edgeL(uv, 1.2);
         if (Pi.z > IHI.z) return edgeL(uv, 1.3);          // caught at the rim from inside the glass
+        if (film && n.y > 0.5) return filmOut(Pe, d, uv);   // the back pane from behind: its film
         if (front && (Pi.x < ILO.x || Pi.x > IHI.x)) return edgeL(uv, 1.0) * T;   // a side pane's edge, end-on
         if (!front && (Pi.y < ILO.y || Pi.y > IHI.y)) return edgeL(uv, 1.0) * T;
         // silicone in the inside corners: a dark bead
@@ -560,6 +607,7 @@ async function main() {
         o = mix(o, lit * vec3(0.95, 1.0, 1.02) * 0.45, m * 0.85);
         return o;
       }
+      vec3 glass(vec3 Pe, vec3 d, vec3 n, vec3 behind, vec2 uv) { return glassF(Pe, d, n, behind, uv, true); }
       // the table (dark, satin): what it mirrors of the tank, softer the farther it lies from the reflected point
       vec3 table(vec3 d) {
         float tt = (-G - uEye.z) / d.z; vec3 Pt = uEye + d * tt;
@@ -586,7 +634,9 @@ async function main() {
           if (ts > tx + 1e-4) {
             vec3 m = tx == tf.x ? vec3(sign(d.x), 0.0, 0.0) : tx == tf.y ? vec3(0.0, sign(d.y), 0.0) : vec3(0.0, 0.0, sign(d.z));
             vec3 Px = uEye + d * tx;
-            col = glass(Px, -d, m, col + (d.z < 0.0 ? table(d) : vec3(0.0)), vUv);
+            // (out through the back pane: its film's dull black inside, nothing beyond; the rest view kept as the
+            // film's frame has it)
+            col = glassF(Px, -d, m, col + (d.z < 0.0 ? table(d) * (m.y < 0.5 ? 1.0 : 1.0 - uFar) : vec3(0.0)), vUv, false);
           }
           col = glass(uEye + d * t, d, n, col, vUv);
         } else if (d.z < 0.0 && dd >= 1.0) {
@@ -917,10 +967,12 @@ async function main() {
   // orbit keeps them all.
   const culled = { before: 0, after: 0, sectors: [] };
   function cullHidden() {
-    const idMat = (base) => new THREE.ShaderMaterial({ uniforms: { uBase: { value: base }, uClipLo: tank.userData.U.uClipLo, uClipHi: tank.userData.U.uClipHi }, side: THREE.DoubleSide,
-      vertexShader: `attribute vec3 iPos; attribute vec4 iQuat; attribute float iScale; flat out float vId; out vec3 vW; uniform float uBase;
+    // (the tufts added for the turn hide others only where they are drawn: uNewW)
+    const idMat = (base) => new THREE.ShaderMaterial({ uniforms: { uBase: { value: base }, uClipLo: tank.userData.U.uClipLo, uClipHi: tank.userData.U.uClipHi, uNewW: tank.userData.U.uNewW }, side: THREE.DoubleSide,
+      vertexShader: `attribute vec3 iPos; attribute vec4 iQuat; attribute float iScale; attribute float iNew; flat out float vId; out vec3 vW; uniform float uBase, uNewW;
         vec3 qrot(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
-        void main() { vId = uBase + float(gl_InstanceID) + 1.0; vW = iPos + qrot(iQuat, position * iScale); gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0); }`,
+        void main() { vId = uBase + float(gl_InstanceID) + 1.0; vW = iPos + qrot(iQuat, position * iScale); gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+          if (iNew > 0.5 && uNewW < 0.5) gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`,
       fragmentShader: `flat in float vId; in vec3 vW; uniform vec3 uClipLo, uClipHi;
         void main() { if (any(lessThan(vW, uClipLo)) || any(greaterThan(vW, uClipHi))) discard;
           float i = vId; gl_FragColor = vec4(mod(i, 256.0), mod(floor(i / 256.0), 256.0), floor(i / 65536.0), 255.0) / 255.0; }` });
@@ -983,8 +1035,8 @@ async function main() {
         const gq = new THREE.InstancedBufferGeometry();
         for (const nm of ['position', 'normal', 'aAlb']) gq.setAttribute(nm, g.attributes[nm]);
         gq.setIndex(g.index);
-        for (const nm of ['iPos', 'iQuat', 'iScale', 'iLight', 'iDp', 'iDn', 'iNew']) {
-          const at = g.attributes[nm], w = at.itemSize, a = new Float32Array(Math.max(order.length, 1) * w);
+        for (const nm of ['iPos', 'iQuat', 'iScale', 'iLight', 'iDp', 'iDn', 'iNew', 'iSV0', 'iSV1', 'iSF']) {
+          const at = g.attributes[nm]; if (!at) continue; const w = at.itemSize, a = new Float32Array(Math.max(order.length, 1) * w);
           for (let k = 0; k < order.length; k++) for (let c = 0; c < w; c++) a[k * w + c] = at.array[order[k] * w + c];
           gq.setAttribute(nm, new THREE.InstancedBufferAttribute(a, w));
         }
@@ -1072,6 +1124,140 @@ async function main() {
     along(new THREE.CylinderGeometry(0.0018, 0.0018, 1, 10, 1), new THREE.Vector3(bodyB.x, yb + GLASS / 2 + 0.003, IN.z1 - 0.008), new THREE.Vector3(bodyB.x, yb + GLASS / 2 + 0.010, IN.z1 - 0.008));
     { const k = new THREE.Mesh(new THREE.CylinderGeometry(0.0042, 0.0042, 0.003, 16, 1), matte); k.position.set(bodyB.x, yb + GLASS / 2 + 0.0115, IN.z1 - 0.008); k.rotation.x = Math.PI / 2; k.frustumCulled = false; objScene.add(k); }
   }
+  // ---- the outer sides' stills, projected the same way. Which camera saw what is decided once, here: each camera's
+  // depth picture (the whole set, outer parts included, every tuft) is read back, and each vertex of the static mesh
+  // (each tuft, over a sample of its vertices) keeps one visibility per camera (aSV0, aSV1; iSV0, iSV1), and the
+  // blurred pictures' colour around it for what no camera saw first (aSF; iSF). The shader then only projects.
+  const sideInfo = { n: 0 };
+  {
+    const SD = await sideP;
+    if (SD && !Q.has('noside')) {
+      const t0 = performance.now();
+      const cs = SD.cams.map((c, i) => sideCam(c, SD.ims[i])), n = cs.length;
+      // test points: where each lands against where the files say (pixels from the top left)
+      sideInfo.err = cs.map((c) => {
+        let mx = 0, sum = 0;
+        for (const t of c.tp) {
+          const d = new THREE.Vector3(...(t.p || t.world)).sub(c.e), z = d.dot(c.f);
+          const qx = d.dot(c.r) / (z * c.tx) - c.cx, qy = d.dot(c.u) / (z * c.ty) - c.cy;
+          const e = Math.hypot((0.5 + 0.5 * qx) * c.W - t.px[0], (0.5 - 0.5 * qy) * c.H - t.px[1]); mx = Math.max(mx, e); sum += e;
+        }
+        return { name: c.name, n: c.tp.length, max: +mx.toFixed(2), mean: +(sum / Math.max(c.tp.length, 1)).toFixed(2) };
+      });
+      if (CAP) console.log('side stills, test points (px):', JSON.stringify(sideInfo.err));
+      // the pictures, side by side at the largest one's size (each fills its tile)
+      let TW = Math.max(...SD.ims.map((im) => im.width)), TH = Math.max(...SD.ims.map((im) => im.height));
+      const lim = Math.min(renderer.capabilities.maxTextureSize, 8192), k = Math.min(1, lim / (n * TW)); TW = Math.round(TW * k); TH = Math.round(TH * k);
+      const cv = document.createElement('canvas'); cv.width = n * TW; cv.height = TH;
+      const g = cv.getContext('2d'); SD.ims.forEach((im, i) => g.drawImage(im, i * TW, 0, TW, TH));
+      const tex = new THREE.Texture(cv); tex.flipY = false; tex.colorSpace = THREE.NoColorSpace; tex.generateMipmaps = false;
+      tex.minFilter = tex.magFilter = THREE.LinearFilter; tex.needsUpdate = true;
+      // and blurred (about 6 mm at the panes), read here only: the surroundings' colour, for what no camera met first
+      const BW = 48, BH = Math.round(BW * TH / TW), cb = document.createElement('canvas'); cb.width = n * BW; cb.height = BH;
+      const gb = cb.getContext('2d', { willReadFrequently: true }); gb.imageSmoothingQuality = 'high'; gb.filter = 'blur(1.5px)';
+      SD.ims.forEach((im, i) => { gb.save(); gb.beginPath(); gb.rect(i * BW, 0, BW, BH); gb.clip(); gb.drawImage(im, i * BW, 0, BW, BH); gb.restore(); });
+      const blurPx = gb.getImageData(0, 0, n * BW, BH).data;
+      // the depth pictures, one camera at a time, read back
+      const ZW = 512, ZH = Math.round(ZW * TH / TW);
+      const rtSZ = rt(ZW, ZH, { type: THREE.FloatType, depthBuffer: true, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+      const zc = new THREE.PerspectiveCamera(); zc.matrixAutoUpdate = false; zc.matrixWorldAutoUpdate = false;
+      const fe = TU0.uFE.value.clone(), ff = TU0.uFF.value.clone();
+      TU0.uDepthMode.value = 1; TU0.uSwOn.value = 0; TU0.uZAll.value = 1; tank.userData.setDepth(true); clip(true);
+      const dr0 = Object.assign({}, tank.children[0].geometry.drawRange); tank.children[0].geometry.setDrawRange(0, Infinity);
+      renderer.setClearColor(0x000000, 1);
+      const Z = cs.map((c, i) => {
+        const nr = 0.05;
+        zc.projectionMatrix.makePerspective((-1 + c.cx) * c.tx * nr, (1 + c.cx) * c.tx * nr, (1 + c.cy) * c.ty * nr, (-1 + c.cy) * c.ty * nr, nr, 3.0);
+        zc.projectionMatrixInverse.copy(zc.projectionMatrix).invert();
+        zc.matrixWorld.makeBasis(c.r, c.u, c.f.clone().negate()).setPosition(c.e); zc.matrixWorldInverse.copy(zc.matrixWorld).invert();
+        TU0.uFE.value.copy(c.e); TU0.uFF.value.copy(c.f);
+        renderer.setRenderTarget(rtSZ); renderer.clear(); renderer.render(scene, zc);
+        const px = new Float32Array(ZW * ZH * 4); renderer.readRenderTargetPixels(rtSZ, 0, 0, ZW, ZH, px);
+        const z = new Float32Array(ZW * ZH); for (let j = 0; j < ZW * ZH; j++) z[j] = px[4 * j];
+        TU0.uSE.value[i].copy(c.e); TU0.uSR.value[i].copy(c.r); TU0.uSU.value[i].copy(c.u); TU0.uSF.value[i].copy(c.f); TU0.uST.value[i].set(c.tx, c.ty, c.cx, c.cy);
+        return z;
+      });
+      tank.userData.setDepth(false); TU0.uDepthMode.value = 0; TU0.uSwOn.value = 1; TU0.uZAll.value = 0; clip(true);
+      TU0.uFE.value.copy(fe); TU0.uFF.value.copy(ff);
+      renderer.setRenderTarget(null); rtSZ.dispose(); tank.children[0].geometry.setDrawRange(dr0.start, dr0.count);
+      const en = SD.J.encoding || (SD.J.still_range ? { range: SD.J.still_range } : {});
+      // a point's visibility to each camera (0..1), and the blurred pictures' encoded colour there (weight in [3])
+      const CE = cs.map((c) => [c.e.x, c.e.y, c.e.z, c.r.x, c.r.y, c.r.z, c.u.x, c.u.y, c.u.z, c.f.x, c.f.y, c.f.z, c.tx, c.ty, c.cx, c.cy]);
+      const zAt = (zz, x, y) => (x < 0 || y < 0 || x >= ZW || y >= ZH) ? 0 : zz[y * ZW + x];
+      const vis = new Float32Array(8), fill = new Float32Array(4);
+      const look = (x, y, z) => {
+        vis.fill(0); fill.fill(0); let fw = 0;
+        for (let i = 0; i < n; i++) {
+          const C = CE[i], dx = x - C[0], dy = y - C[1], dz = z - C[2], zf = dx * C[9] + dy * C[10] + dz * C[11];
+          if (zf < 0.02) continue;
+          const qx = (dx * C[3] + dy * C[4] + dz * C[5]) / (zf * C[12]) - C[14], qy = (dx * C[6] + dy * C[7] + dz * C[8]) / (zf * C[13]) - C[15];
+          if (Math.abs(qx) >= 1 || Math.abs(qy) >= 1) continue;
+          const u = 0.5 + 0.5 * qx, v = 0.5 + 0.5 * qy, e = 1 - smooth(0.9, 1, Math.max(Math.abs(qx), Math.abs(qy)));
+          // the blurred surroundings (any camera whose frame holds the place)
+          const bx = Math.min(BW - 1, Math.floor(u * BW)) + i * BW, by = Math.min(BH - 1, Math.floor((1 - v) * BH)), o = 4 * (by * n * BW + bx);
+          fill[0] += blurPx[o] * e; fill[1] += blurPx[o + 1] * e; fill[2] += blurPx[o + 2] * e; fw += e; fill[3] = Math.max(fill[3], e);
+          // seen first: the farthest of five nearest depths (the middle and the four diagonals), within a tolerance
+          const zz = Z[i], px = Math.floor(u * ZW), py = Math.floor(v * ZH);
+          const zm = Math.max(zAt(zz, px, py), zAt(zz, px + 1, py + 1), zAt(zz, px - 1, py - 1), zAt(zz, px + 1, py - 1), zAt(zz, px - 1, py + 1));
+          if (zm <= 0) continue;
+          const tol = 0.003 + 0.008 * zf;
+          vis[i] = 1 - smooth(0.5 * tol, tol, zf - zm);
+        }
+        if (fw > 0) { fill[0] /= fw * 255; fill[1] /= fw * 255; fill[2] /= fw * 255; }
+      };
+      const K = tank.children;
+      // the static mesh: per vertex
+      {
+        const gS = K[0].geometry, P = gS.attributes.position, nv = P.count;
+        const a0 = new Uint8Array(nv * 4), a1 = new Uint8Array(nv * 4), af = new Uint8Array(nv * 4);
+        for (let j = 0; j < nv; j++) {
+          look(P.getX(j), P.getY(j), P.getZ(j));
+          for (let c = 0; c < 4; c++) { a0[4 * j + c] = Math.round(vis[c] * 255); a1[4 * j + c] = Math.round(vis[c + 4] * 255); af[4 * j + c] = Math.round(fill[c] * 255); }
+        }
+        gS.setAttribute('aSV0', new THREE.BufferAttribute(a0, 4, true)); gS.setAttribute('aSV1', new THREE.BufferAttribute(a1, 4, true)); gS.setAttribute('aSF', new THREE.BufferAttribute(af, 4, true));
+      }
+      // the tufts: per tuft, the mean over up to 24 of its vertices
+      const qv = new THREE.Vector3(), qq = new THREE.Quaternion(), acc = new Float32Array(12);
+      for (let m = 1; m < K.length; m++) {
+        const gT = K[m].geometry, P = gT.attributes.position, nI = gT.attributes.iPos.count;
+        const IP = gT.attributes.iPos.array, IQ = gT.attributes.iQuat.array, IS = gT.attributes.iScale.array;
+        const st = Math.max(1, Math.floor(P.count / 24));
+        const a0 = new Uint8Array(nI * 4), a1 = new Uint8Array(nI * 4), af = new Uint8Array(nI * 4);
+        for (let k2 = 0; k2 < nI; k2++) {
+          acc.fill(0); let ns = 0;
+          qq.set(IQ[4 * k2], IQ[4 * k2 + 1], IQ[4 * k2 + 2], IQ[4 * k2 + 3]);
+          for (let j = 0; j < P.count; j += st) {
+            qv.set(P.getX(j), P.getY(j), P.getZ(j)).multiplyScalar(IS[k2]).applyQuaternion(qq);
+            look(IP[3 * k2] + qv.x, IP[3 * k2 + 1] + qv.y, IP[3 * k2 + 2] + qv.z);
+            for (let c = 0; c < 8; c++) acc[c] += vis[c];
+            for (let c = 0; c < 3; c++) acc[8 + c] += fill[c] * fill[3];
+            acc[11] += fill[3]; ns++;
+          }
+          for (let c = 0; c < 4; c++) { a0[4 * k2 + c] = Math.round(acc[c] / ns * 255); a1[4 * k2 + c] = Math.round(acc[c + 4] / ns * 255); }
+          for (let c = 0; c < 3; c++) af[4 * k2 + c] = Math.round(acc[11] > 0 ? acc[8 + c] / acc[11] * 255 : 0);
+          af[4 * k2 + 3] = Math.round(acc[11] / ns * 255);
+        }
+        gT.setAttribute('iSV0', new THREE.InstancedBufferAttribute(a0, 4, true)); gT.setAttribute('iSV1', new THREE.InstancedBufferAttribute(a1, 4, true)); gT.setAttribute('iSF', new THREE.InstancedBufferAttribute(af, 4, true));
+      }
+      if (en.kind === 'srgb') TU0.uSideEnc.value.set(0, 0, 0, (en.k ?? 1) * SIDE_LEVEL);
+      else { const rg = en.range || S.still_range || [-14, 3]; TU0.uSideEnc.value.set(1, rg[0], rg[1], (en.k ?? STILL_K * SIDE_K) * SIDE_LEVEL); }
+      TU0.uSideG.value.set(...SIDE_G); TU0.uSideF.value.set(...SIDE_F);
+      TU0.uSideA.value = tex; TU0.uSideN.value = n;
+      renderer.initTexture(tex);
+      renderer.getContext().finish();
+      Object.assign(sideInfo, { n, names: cs.map((c) => c.name), ms: +(performance.now() - t0).toFixed(1), tile: [TW, TH], depth: [ZW, ZH],
+        mb: +((n * TW * TH * 4) / 1048576).toFixed(1), tex });
+    }
+  }
+  // ---- the back pane's black film, on its outside: a plane there for the depth (what is behind it, the fish too, hides);
+  // its look is the glass pass's. What only it would show is not shaded at all (uBack)
+  {
+    const fp = new THREE.Mesh(new THREE.PlaneGeometry(IN.x1 - IN.x0 + 2 * GLASS, IN.z1), new THREE.ShaderMaterial({
+      vertexShader: 'void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'void main() { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); }' }));
+    fp.position.set((IN.x0 + IN.x1) / 2, IN.y1 + GLASS, IN.z1 / 2); fp.rotation.x = -Math.PI / 2; fp.frustumCulled = false; objScene.add(fp);
+    TU0.uBack.value.set(IN.y1 + GLASS, IN.z1, IN.x0 - GLASS, IN.x1 + GLASS);
+  }
   if (!ORBIT) cullHidden();
   const filmZ = {};
   // ---- the film's still, projected from the film's camera; its depth picture decides what that camera saw
@@ -1086,74 +1272,6 @@ async function main() {
     renderer.setRenderTarget(rtZ); renderer.clear(); renderer.render(scene, filmCam);
     tank.userData.setDepth(false); TU.uDepthMode.value = 0; TU.uSwOn.value = 1; clip(true);
     TU.uFilmZ.value = rtZ.texture; FZ.value = rtZ.texture; filmZ.rt = rtZ; TU.uUseStill.value = Q.has('nostill') ? 0 : 1;
-  }
-  // ---- the outer sides' stills, projected the same way: each camera's depth picture (the whole set, outer parts
-  // included, every tuft) made once here, the three side by side; the pictures side by side in one texture
-  const sideInfo = { n: 0 };
-  {
-    const SD = await sideP;
-    if (SD && !Q.has('noside')) {
-      const t0 = performance.now();
-      const cs = SD.cams.map((c, i) => sideCam(c, SD.ims[i])), n = cs.length;
-      // test points: where each lands against where the files say (pixels from the top left)
-      sideInfo.err = cs.map((c) => {
-        let mx = 0, sum = 0, mxF = 0;
-        for (const t of c.tp) {
-          const d = new THREE.Vector3(...(t.p || t.world)).sub(c.e), z = d.dot(c.f);
-          const qx = d.dot(c.r) / (z * c.tx) - c.cx, qy = d.dot(c.u) / (z * c.ty) - c.cy;
-          const u = (0.5 + 0.5 * qx) * c.W, v = (0.5 - 0.5 * qy) * c.H;
-          const e = Math.hypot(u - t.px[0], v - t.px[1]); mx = Math.max(mx, e); sum += e;
-          mxF = Math.max(mxF, Math.hypot(u - t.px[0], c.H - v - t.px[1]));
-        }
-        return { name: c.name, n: c.tp.length, max: +mx.toFixed(2), mean: +(sum / Math.max(c.tp.length, 1)).toFixed(2), maxIfYUp: +mxF.toFixed(2) };
-      });
-      if (CAP) console.log('side stills, test points (px):', JSON.stringify(sideInfo.err));
-      // the pictures, side by side at the largest one's size (each fills its tile)
-      let TW = Math.max(...cs.map((c) => SD.ims[cs.indexOf(c)].width)), TH = Math.max(...SD.ims.map((im) => im.height));
-      const lim = Math.min(renderer.capabilities.maxTextureSize, 8192), k = Math.min(1, lim / (3 * TW)); TW = Math.round(TW * k); TH = Math.round(TH * k);
-      const cv = document.createElement('canvas'); cv.width = 3 * TW; cv.height = TH;
-      const g = cv.getContext('2d'); SD.ims.forEach((im, i) => g.drawImage(im, i * TW, 0, TW, TH));
-      const tex = new THREE.Texture(cv); tex.flipY = false; tex.colorSpace = THREE.NoColorSpace; tex.generateMipmaps = false;
-      tex.minFilter = tex.magFilter = THREE.LinearFilter; tex.needsUpdate = true;
-      // and blurred (about 6 mm at the panes): the surroundings' colour, for what no camera met first
-      const BW = 48, BH = Math.round(BW * TH / TW), cb = document.createElement('canvas'); cb.width = 3 * BW; cb.height = BH;
-      const gb = cb.getContext('2d'); gb.imageSmoothingQuality = 'high'; gb.filter = 'blur(1.5px)';
-      SD.ims.forEach((im, i) => { gb.save(); gb.beginPath(); gb.rect(i * BW, 0, BW, BH); gb.clip(); gb.drawImage(im, i * BW, 0, BW, BH); gb.restore(); });
-      const texB = new THREE.Texture(cb); texB.flipY = false; texB.colorSpace = THREE.NoColorSpace; texB.generateMipmaps = false;
-      texB.minFilter = texB.magFilter = THREE.LinearFilter; texB.needsUpdate = true;
-      // their depth pictures
-      const ZW = 768, ZH = Math.round(ZW * TH / TW);
-      const rtSZ = rt(3 * ZW, ZH, { type: THREE.FloatType, format: THREE.RedFormat, depthBuffer: true, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
-      const zc = new THREE.PerspectiveCamera(); zc.matrixAutoUpdate = false; zc.matrixWorldAutoUpdate = false;
-      const K = tank.children, geo = K.map((m) => m.geometry), dr = Object.assign({}, K[0].geometry.drawRange);
-      if (fullG) K.forEach((m, i) => { m.geometry = fullG[i]; }); K[0].geometry.setDrawRange(0, Infinity);
-      const fe = TU.uFE.value.clone(), ff = TU.uFF.value.clone();
-      TU.uDepthMode.value = 1; TU.uSwOn.value = 0; TU.uZAll.value = 1; tank.userData.setDepth(true); clip(true);
-      renderer.setRenderTarget(rtSZ); renderer.setClearColor(0x000000, 1); renderer.clear();
-      cs.forEach((c, i) => {
-        const nr = 0.05;
-        zc.projectionMatrix.makePerspective((-1 + c.cx) * c.tx * nr, (1 + c.cx) * c.tx * nr, (1 + c.cy) * c.ty * nr, (-1 + c.cy) * c.ty * nr, nr, 3.0);
-        zc.projectionMatrixInverse.copy(zc.projectionMatrix).invert();
-        zc.matrixWorld.makeBasis(c.r, c.u, c.f.clone().negate()).setPosition(c.e); zc.matrixWorldInverse.copy(zc.matrixWorld).invert();
-        TU.uFE.value.copy(c.e); TU.uFF.value.copy(c.f);
-        rtSZ.viewport.set(i * ZW, 0, ZW, ZH); rtSZ.scissor.set(i * ZW, 0, ZW, ZH); rtSZ.scissorTest = true;
-        renderer.setRenderTarget(rtSZ); renderer.render(scene, zc);
-        TU.uSE.value[i].copy(c.e); TU.uSR.value[i].copy(c.r); TU.uSU.value[i].copy(c.u); TU.uSF.value[i].copy(c.f); TU.uST.value[i].set(c.tx, c.ty, c.cx, c.cy);
-      });
-      rtSZ.viewport.set(0, 0, 3 * ZW, ZH); rtSZ.scissorTest = false;
-      tank.userData.setDepth(false); TU.uDepthMode.value = 0; TU.uSwOn.value = 1; TU.uZAll.value = 0; clip(true);
-      TU.uFE.value.copy(fe); TU.uFF.value.copy(ff);
-      K.forEach((m, i) => { m.geometry = geo[i]; }); K[0].geometry.setDrawRange(dr.start, dr.count);
-      renderer.setRenderTarget(null);
-      const en = SD.J.encoding || (SD.J.still_range ? { range: SD.J.still_range } : {});
-      if (en.kind === 'srgb') TU.uSideEnc.value.set(0, 0, 0, en.k ?? 1);
-      else { const rg = en.range || S.still_range || [-14, 3]; TU.uSideEnc.value.set(1, rg[0], rg[1], en.k ?? STILL_K * SIDE_K); }
-      TU.uSideA.value = tex; TU.uSideB.value = texB; TU.uSideZ.value = rtSZ.texture; TU.uSideZpx.value.set(1 / (3 * ZW), 1 / ZH); TU.uSideN.value = n;
-      renderer.initTexture(tex);
-      renderer.getContext().finish();
-      Object.assign(sideInfo, { n, ms: +(performance.now() - t0).toFixed(1), tile: [TW, TH], depth: [ZW, ZH],
-        mb: +((3 * TW * TH * 4 + 3 * ZW * ZH * 8) / 1048576).toFixed(1), rt: rtSZ, tex });
-    }
   }
   // measurement (with ?cap): GPU time of whole frames (EXT_disjoint_timer_query_webgl2), which the browser's frame pacing and a
   // hidden pane do not touch; and wall time over n frames with a finish after each
